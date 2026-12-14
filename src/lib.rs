@@ -2,6 +2,7 @@
 //! Applications own encryption, wallet actions, acknowledgement and retries.
 mod recipient_batch;
 mod recipient_payment;
+pub mod request_payment;
 mod single_payment;
 pub mod transport;
 pub mod types;

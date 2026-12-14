@@ -201,3 +201,36 @@ outputs and exercises Rust's list/accept/ack path using the resulting fixture.
 The canonical client plan emits one output per payee. These checks use
 unsigned BEEF, fabricated funds and synthetic acceptance in the post-auth
 handlers.
+
+## BRC-105 header-mode request
+
+At the same pin, the actual TS SDK `AuthFetch` and the priced TS `/listMessages`
+route exchange a `402` challenge and a 55-sat receipt in-process. A fixture
+wallet checks the `noSend` preparation and returns a synthetic submission
+result. The Rust `RequestPaymentPlan` checks the expected authenticated
+operator and cap, derives the one payee output and binds wallet-provided BEEF
+to the original request. An embedding transport must supply authenticated
+response metadata and retry the identical bound request/header.
+
+Run from the client checkout after the pinned setup. Use new absolute
+paths for the captures. In the following command `ts_fixture` can point to
+the versioned server fixture or a fresh TS capture.
+
+```sh
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGEBOX_BRC105_TS_OUTPUT="$ts_fixture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_header_driver.ts
+MESSAGEBOX_BRC105_CHALLENGE="$ts_fixture" MESSAGEBOX_BRC105_RUST_PAYMENT="$rust_wire" cargo test --locked --offline --test brc105_header -- --ignored
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGEBOX_BRC105_RUST_CHALLENGE="$rust_challenge" MESSAGEBOX_BRC105_RUST_PAYMENT="$rust_wire" MESSAGEBOX_BRC105_TS_RECEIPT="$ts_receipt" MESSAGEBOX_BRC105_TS_OUTPUT="$ts_wire_for_rust" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_header_driver.ts
+MESSAGEBOX_BRC105_CHALLENGE="$ts_fixture" MESSAGEBOX_BRC105_RECEIPT="$ts_receipt" cargo test --locked --offline --test brc105_header -- --ignored
+```
+
+Create `rust_challenge` with the Rust server test before the reverse driver run.
+Run the same client test against that challenge to make `rust_wire_for_rust`.
+
+```sh
+MESSAGEBOX_BRC105_RUST_CHALLENGE="$rust_challenge" cargo test --locked --offline --test brc105_header
+MESSAGEBOX_BRC105_TS_RUST_CHALLENGE="$ts_wire_for_rust" MESSAGEBOX_BRC105_RUST_PAYMENT="$rust_wire_for_rust" MESSAGEBOX_BRC105_RUST_RECEIPT="$rust_receipt" cargo test --locked --offline --test brc105_header
+```
+
+These fixtures exercise the post-auth header seam and list handler. Mounted
+authentication, multipart, and a funded wallet lifecycle require separate
+acceptance.

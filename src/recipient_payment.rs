@@ -157,6 +157,39 @@ async fn planned_payment_output(
     let suffix = encoded["derivationSuffix"]
         .as_str()
         .ok_or_else(|| invalid("invalid derivation suffix"))?;
+    let script = payment_script(wallet, payee, prefix, suffix, originator).await?;
+    let output = CreateActionOutput {
+        locking_script: Some(script),
+        satoshis,
+        output_description: description.into(),
+        custom_instructions: Some(
+            json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": suffix,
+                "recipientIdentityKey": recipient
+            })
+            .to_string(),
+        ),
+        basket: None,
+        tags: None,
+    };
+    Ok((
+        recipient,
+        output,
+        InternalizeOutput::WalletPayment {
+            output_index,
+            payment,
+        },
+    ))
+}
+
+pub(crate) async fn payment_script(
+    wallet: &impl WalletInterface,
+    payee: PublicKey,
+    prefix: &str,
+    suffix: &str,
+    originator: Option<&str>,
+) -> Result<Vec<u8>, Error> {
     let derived = wallet
         .get_public_key(
             GetPublicKeyArgs {
@@ -187,29 +220,7 @@ async fn planned_payment_output(
     let script = P2PKH::from_public_key_hash(hash)
         .lock()
         .map_err(|_| invalid("invalid payment locking script"))?;
-    let output = CreateActionOutput {
-        locking_script: Some(script.to_binary()),
-        satoshis,
-        output_description: description.into(),
-        custom_instructions: Some(
-            json!({
-                "derivationPrefix": prefix,
-                "derivationSuffix": suffix,
-                "recipientIdentityKey": recipient
-            })
-            .to_string(),
-        ),
-        basket: None,
-        tags: None,
-    };
-    Ok((
-        recipient,
-        output,
-        InternalizeOutput::WalletPayment {
-            output_index,
-            payment,
-        },
-    ))
+    Ok(script.to_binary())
 }
 
 pub(crate) fn recipient_action_options() -> CreateActionOptions {
