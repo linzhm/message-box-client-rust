@@ -24,6 +24,8 @@ paths = {
  "@reference/payment-intents": ["infra/message-box-server/src/migrations/2026-09-21-001-message-payment-intents.ts"],
  "@reference/payment-replay": ["infra/message-box-server/src/security/KnexPaymentReplayStore.ts"],
  "@reference/runtime": ["infra/message-box-server/src/runtimeDeps.ts"],
+ "@reference/payment": ["packages/middleware/payment-express-middleware/src/index.ts"],
+ "@reference/pricing": ["infra/message-box-server/src/config/pricing.ts"],
  "@reference/routes": ["infra/message-box-server/src/routes/index.ts"],
 }
 (here / "tsconfig.local.json").write_text(json.dumps({"compilerOptions":{"baseUrl":str(root),"paths":paths}}, indent=2))

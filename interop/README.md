@@ -201,3 +201,183 @@ outputs and exercises Rust's list/accept/ack path using the resulting fixture.
 The canonical client plan emits one output per payee. These checks use
 unsigned BEEF, fabricated funds and synthetic acceptance in the post-auth
 handlers.
+
+## BRC-105 header-mode request
+
+At the same pin, the actual TS SDK `AuthFetch` and the priced TS `/listMessages`
+route exchange a `402` challenge and a 55-sat receipt in-process. A fixture
+wallet checks the `noSend` preparation and returns a synthetic submission
+result. The Rust `RequestPaymentPlan` checks the expected authenticated
+operator and cap, derives the one payee output and binds wallet-provided BEEF
+to the original request. An embedding transport must supply authenticated
+response metadata and retry the identical bound request/header.
+
+Run from the client checkout after the pinned setup. Use new absolute
+paths for the captures. In the following command `ts_fixture` can point to
+the versioned server fixture or a fresh TS capture.
+
+```sh
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGEBOX_BRC105_TS_OUTPUT="$ts_fixture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_header_driver.ts
+MESSAGEBOX_BRC105_CHALLENGE="$ts_fixture" MESSAGEBOX_BRC105_RUST_PAYMENT="$rust_wire" cargo test --locked --offline --test brc105_header -- --ignored
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGEBOX_BRC105_RUST_CHALLENGE="$rust_challenge" MESSAGEBOX_BRC105_RUST_PAYMENT="$rust_wire" MESSAGEBOX_BRC105_TS_RECEIPT="$ts_receipt" MESSAGEBOX_BRC105_TS_OUTPUT="$ts_wire_for_rust" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_header_driver.ts
+MESSAGEBOX_BRC105_CHALLENGE="$ts_fixture" MESSAGEBOX_BRC105_RECEIPT="$ts_receipt" cargo test --locked --offline --test brc105_header -- --ignored
+```
+
+Create `rust_challenge` with the Rust server test before the reverse driver run.
+Run the same client test against that challenge to make `rust_wire_for_rust`.
+
+```sh
+MESSAGEBOX_BRC105_RUST_CHALLENGE="$rust_challenge" cargo test --locked --offline --test brc105_header
+MESSAGEBOX_BRC105_TS_RUST_CHALLENGE="$ts_wire_for_rust" MESSAGEBOX_BRC105_RUST_PAYMENT="$rust_wire_for_rust" MESSAGEBOX_BRC105_RUST_RECEIPT="$rust_receipt" cargo test --locked --offline --test brc105_header
+```
+
+These fixtures exercise the post-auth header seam and list handler. Mounted
+authentication, multipart, and a funded wallet lifecycle require separate
+acceptance.
+
+### Authenticated loopback and mixed fees
+
+The loopback uses existing BRC-103/104 SDK authentication and public
+fixture identities. It drives TS to the Rust HTTP adapter with header
+and explicitly opted-in multipart requests. The pinned TS MessageBox
+mount uses header mode. The TS server fixture runs its ordinary header
+middleware and routes, then gives the authenticated `402` to the Rust
+test. The Rust sender verifies the paid response and exact-replay `409`
+with each transport. For multipart, the fixture calls the existing Rust SDK
+Peer and HTTP transport with the exact BRC-104 frame. The high-level SDK
+AuthFetch strips the boundary from Content-Type, so the application cannot
+use that method for multipart. `BoundRequestPayment::multipart` produces
+the body and full Content-Type to sign and send together. Keep the same
+encoded body and boundary for an exact retry.
+
+When the application has explicitly selected BRC-105 request pricing,
+`RecipientPaymentPlan::for_request_pricing` produces just the recipient's
+body output. The raw quote on this route still reports the stored legacy
+operator fee. The fixture checks the 7/19-sat raw quote, a separate 55-sat
+request receipt, the original BEEF and single 19-sat recipient remittance,
+and acknowledgement after synthetic acceptance.
+
+Build the server example `http_auth_fixture` and this Rust test binary,
+then set `server_fixture` and `rust_test` to their absolute paths. Use the
+same pinned TS setup described above.
+
+```sh
+cargo test --locked --offline --features experimental-auth --test brc105_authenticated --no-run
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGE_BOX_ROUTE_PRICES_JSON='{"/sendMessage":55}' MESSAGEBOX_BRC105_HTTP_FIXTURE="$server_fixture" MESSAGEBOX_BRC105_RUST_CLIENT="$rust_test" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_loopback.ts
+```
+
+The test listeners bind exclusively to 127.0.0.1. Wallet preparation,
+submission and acceptance use fabricated transactions and synthetic
+results.
+
+### Automatic payment from the typed Client
+
+`PaidAuthFetch` is the explicit request-payment transport under
+`experimental-auth`. The application supplies the expected origin and
+authenticated server key and a BRC-100 wallet. Without a grant, the
+transport returns the authenticated `402` without invoking a spending
+operation. To authorize a single 55-sat poll:
+
+```rust,ignore
+let grant = RequestChargeAuthorization::new(
+    "POST", "/listMessages", 55, PaymentTransport::Automatic,
+)?;
+let auth = PaidAuthFetch::new(origin, server_identity, wallet)?.authorize_once(grant)?;
+let client = Client::new(origin, auth)?;
+let page = client.list(&request).await?;
+let receipt = client.request_payment_receipt()?;
+```
+
+The transport uses the SDK Peer for authentication, preserves the full
+multipart Content-Type and keeps each exchange on the configured origin.
+After validating the signed challenge and cap, it asks the wallet to
+prepare the output with `noSend`, verifies the BEEF, then requests
+`sendWith` for that transaction. It reuses the saved HTTP payment and
+verifies the signed paid amount. If the outcome is uncertain, the grant
+stays consumed and the error carries the transaction ID. After confirmed
+wallet submission, `repeat_submitted_request` sends the saved evidence
+and body without another spending operation.
+
+Build the test below and set `paid_test` to the reported test binary path.
+Use the same pinned TS setup and `server_fixture` as above.
+
+```sh
+cargo test --locked --offline --features experimental-auth --test brc105_paid_client --no-run
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGE_BOX_ROUTE_PRICES_JSON='{"/sendMessage":55}' MESSAGEBOX_BRC105_HTTP_FIXTURE="$server_fixture" MESSAGEBOX_BRC105_PAID_CLIENT="$paid_test" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_loopback.ts
+```
+
+Before spending, a priced send rejects a body that still carries a legacy
+operator remittance. A recipient-only body payment remains eligible.
+
+This runs ordinary Client list and mixed-fee send against the pinned TS
+and Rust loopback adapters with public test identities. It covers no
+grant, an insufficient cap, a single synthetic payment, signed receipts
+and exact replay. The pinned app uses mutual authentication without an
+application certificate request. Explicit certificate disclosure remains unsupported.
+
+The paid request defaults to three attempts. Use `with_payment_attempts(1)`
+on the grant to disable automatic repeats, or select two or three attempts.
+Only an identical signed challenge or an exchange timeout permits a repeat.
+A changed price, prefix, version or transport requires reconciliation.
+The TS fixture repeats the signed challenge twice before normal admission,
+then checks a separate changed-price refusal. It also injects the optional
+signed `x-bsv-payment-known-txids` hint. The wallet receives up to 256
+unique lower-case IDs in order. Stock MessageBox does not send this hint.
+
+On a host configured for raw capture, opt into `PaidAuthFetch::with_form_list()`
+for URL-encoded list fields. Numeric pagination requires JSON. The harness
+checks this form profile in both directions over multipart, including the
+signed 55-sat receipt and 409 replay. Mixed sends retain JSON and a separate
+19-sat recipient payment. Generic binary and text payloads, explicit
+certificate exchange and funded settlement are untested.
+
+### Timeout after payment admission
+
+Rebuild the companion server fixture and the paid client test above.
+Prefix the same loopback command with `MESSAGEBOX_LOST_RECEIPT=1` to
+select only the two lost-receipt checks. Allow at least 40 seconds.
+Both exercise header payment on POST /listMessages. The TS host withholds
+a completed 200 carrying a signed 55-sat receipt until Rust times out.
+The Rust host delays the equivalent response past the TS AuthFetch deadline.
+Each sender submits once and repeats identical payment evidence. TS AuthFetch
+returns 409 with no receipt. Rust reports `RequestPaymentOutcomeUnknown`
+with the original transaction ID and no receipt. Reconcile that ID before
+considering any separate authorization. No payment-status endpoint is assumed.
+
+The [pinned typed client](https://github.com/bsv-blockchain/ts-stack/blob/0eb7779e792bfe724a8ec5c7076c59704eccc414/packages/messaging/message-box-client/src/MessageBoxClient.ts#L1105)
+constructs AuthFetch without a certificate request. Its POST methods use JSON,
+even when the message contains encrypted data. Explicit certificate exchanges
+and general-purpose raw bodies belong to the lower SDK and middleware.
+The Rust adapter does not grant certificate disclosure.
+
+### Request pricing and restart evidence
+
+The pinned [route registry](https://github.com/bsv-blockchain/ts-stack/blob/0eb7779e792bfe724a8ec5c7076c59704eccc414/infra/message-box-server/src/routes/index.ts)
+places health endpoints before the payment mount. The [price function](https://github.com/bsv-blockchain/ts-stack/blob/0eb7779e792bfe724a8ec5c7076c59704eccc414/infra/message-box-server/src/config/pricing.ts#L74)
+returns zero on all nine authenticated routes by default. With only
+`MESSAGE_BOX_MONETIZATION_ENABLED=true`, each route charges without an override.
+The earlier 55-sat mixed send used an explicit override. Body fees remain separate.
+
+| HTTP or ledger case | Evidence at 0eb7779e |
+| --- | --- |
+| GET /health, /healthz, /ready | Outside payment middleware by registration |
+| POST /sendMessage | Both directions, 61 sat for one recipient and one byte, including 1 sat storage |
+| POST /listMessages | Both directions, 55 sat for limit 1 |
+| POST /acknowledgeMessage, /registerDevice, /permissions/set | Both directions, 50 sat each |
+| GET /devices, /permissions/get, /permissions/list, /permissions/quote | Both directions, 50 sat each. The quote separately reports 19 sat recipient fee |
+| Rust restart | Same SQLite file, fresh authenticated session, original acknowledgement payment rejected with 409 |
+| Body payment intent store | Reopen preserves prepared, wallet accepted and completed. A new attempt cannot take over an unresolved intent |
+| BRC-105 settlement | Open. A replay claim cannot reconstruct a lost receipt or resolve a wallet effect before the claim. Client submission state is in memory |
+
+Both directions use synthetic wallets, the pinned TS AuthFetch against Rust
+and the typed Rust Client against TS middleware and route handlers. Each
+direction checked nine signed receipts and nine submissions. The TS fixture
+uses in-memory SQLite. Only the Rust process was restarted. No funded wallet,
+chain, Testnet or production deployment was exercised.
+
+Rebuild both fixtures as above. Run this mode without pricing variables
+so the harness can check the disabled baseline before enabling pricing.
+
+```sh
+env -i PATH="$PATH" ENABLE_FIREBASE=false MESSAGEBOX_ALL_ROUTES=1 MESSAGEBOX_BRC105_HTTP_FIXTURE="$server_fixture" MESSAGEBOX_BRC105_PAID_CLIENT="$paid_test" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_loopback.ts
+```

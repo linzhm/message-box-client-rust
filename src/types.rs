@@ -32,7 +32,7 @@ pub struct SendResponse {
     pub message: String,
     pub results: Vec<SentMessage>,
 }
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ListRequest {
     pub message_box: String,

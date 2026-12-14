@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::HashSet, future::Future};
 
-const ANYONE: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+pub(crate) const ANYONE: &str =
+    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 const DESCRIPTION: &str = "MessageBox delivery payment";
 const MAX_LISTED_OUTPUTS: usize = 101;
 const MAX_ATOMIC_BEEF_BYTES: usize = 16 * 1024 * 1024;
@@ -42,8 +43,29 @@ impl RecipientPaymentPlan {
                 "expected a positive recipient-only fee within the payment limit",
             ));
         }
+        Self::for_recipient_fee(recipient, quote.recipient_fee as u64).await
+    }
+
+    /// Plan the recipient's body fee when the caller has explicitly chosen
+    /// BRC-105 request pricing for the host. The TS quote reports its stored
+    /// legacy delivery fee even though the priced send route suppresses it.
+    /// Authorize the separate BRC-105 request fee through its own challenge.
+    pub async fn for_request_pricing(
+        quote: &Quote,
+        recipient: &str,
+        maximum_recipient_fee: u32,
+    ) -> Result<Self, Error> {
+        if quote.recipient_fee <= 0 || quote.recipient_fee as u32 > maximum_recipient_fee {
+            return Err(invalid(
+                "expected a positive recipient fee within the payment limit",
+            ));
+        }
+        Self::for_recipient_fee(recipient, quote.recipient_fee as u64).await
+    }
+
+    async fn for_recipient_fee(recipient: &str, satoshis: u64) -> Result<Self, Error> {
         let (recipient, output, remittance) =
-            planned_recipient_output(recipient, quote.recipient_fee as u64, 0).await?;
+            planned_recipient_output(recipient, satoshis, 0).await?;
         Ok(Self {
             recipient,
             output,
@@ -157,6 +179,39 @@ async fn planned_payment_output(
     let suffix = encoded["derivationSuffix"]
         .as_str()
         .ok_or_else(|| invalid("invalid derivation suffix"))?;
+    let script = payment_script(wallet, payee, prefix, suffix, originator).await?;
+    let output = CreateActionOutput {
+        locking_script: Some(script),
+        satoshis,
+        output_description: description.into(),
+        custom_instructions: Some(
+            json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": suffix,
+                "recipientIdentityKey": recipient
+            })
+            .to_string(),
+        ),
+        basket: None,
+        tags: None,
+    };
+    Ok((
+        recipient,
+        output,
+        InternalizeOutput::WalletPayment {
+            output_index,
+            payment,
+        },
+    ))
+}
+
+pub(crate) async fn payment_script(
+    wallet: &impl WalletInterface,
+    payee: PublicKey,
+    prefix: &str,
+    suffix: &str,
+    originator: Option<&str>,
+) -> Result<Vec<u8>, Error> {
     let derived = wallet
         .get_public_key(
             GetPublicKeyArgs {
@@ -187,29 +242,7 @@ async fn planned_payment_output(
     let script = P2PKH::from_public_key_hash(hash)
         .lock()
         .map_err(|_| invalid("invalid payment locking script"))?;
-    let output = CreateActionOutput {
-        locking_script: Some(script.to_binary()),
-        satoshis,
-        output_description: description.into(),
-        custom_instructions: Some(
-            json!({
-                "derivationPrefix": prefix,
-                "derivationSuffix": suffix,
-                "recipientIdentityKey": recipient
-            })
-            .to_string(),
-        ),
-        basket: None,
-        tags: None,
-    };
-    Ok((
-        recipient,
-        output,
-        InternalizeOutput::WalletPayment {
-            output_index,
-            payment,
-        },
-    ))
+    Ok(script.to_binary())
 }
 
 pub(crate) fn recipient_action_options() -> CreateActionOptions {
