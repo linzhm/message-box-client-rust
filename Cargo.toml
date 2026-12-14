@@ -21,6 +21,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [features]
 default = []
+host-discovery = ["bsv-sdk/network"]
 experimental-auth = ["bsv-sdk/network"]
 
 [[example]]

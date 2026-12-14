@@ -1,3 +1,4 @@
 /target/
 /interop/node_modules/
 /interop/tsconfig.local.json
+/interop/discovery/node_modules/
