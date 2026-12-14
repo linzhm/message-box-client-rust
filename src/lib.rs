@@ -1,5 +1,7 @@
 //! Typed MessageBox wire client. See README for authentication interoperability limits.
-//! No message encryption, payment processing, auto-acknowledgement or retries here.
+//! HTTP calls do not implicitly encrypt messages, pay, acknowledge or retry.
+#[cfg(feature = "experimental-live")]
+pub mod live;
 pub mod transport;
 pub mod types;
 pub use bsv;
