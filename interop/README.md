@@ -234,3 +234,38 @@ MESSAGEBOX_BRC105_TS_RUST_CHALLENGE="$ts_wire_for_rust" MESSAGEBOX_BRC105_RUST_P
 These fixtures exercise the post-auth header seam and list handler. Mounted
 authentication, multipart, and a funded wallet lifecycle require separate
 acceptance.
+
+### Authenticated loopback and mixed fees
+
+The loopback uses existing BRC-103/104 SDK authentication and public
+fixture identities. It drives TS to the Rust HTTP adapter with header
+and explicitly opted-in multipart requests. The pinned TS MessageBox
+mount uses header mode. The TS server fixture runs its ordinary header
+middleware and routes, then gives the authenticated `402` to the Rust
+test. The Rust sender verifies the paid response and exact-replay `409`
+with each transport. For multipart, the fixture calls the existing Rust SDK
+Peer and HTTP transport with the exact BRC-104 frame. The high-level SDK
+AuthFetch strips the boundary from Content-Type, so the application cannot
+use that method for multipart. `BoundRequestPayment::multipart` produces
+the body and full Content-Type to sign and send together. Keep the same
+encoded body and boundary for an exact retry.
+
+When the application has explicitly selected BRC-105 request pricing,
+`RecipientPaymentPlan::for_request_pricing` produces just the recipient's
+body output. The raw quote on this route still reports the stored legacy
+operator fee. The fixture checks the 7/19-sat raw quote, a separate 55-sat
+request receipt, the original BEEF and single 19-sat recipient remittance,
+and acknowledgement after synthetic acceptance.
+
+Build the server example `http_auth_fixture` and this Rust test binary,
+then set `server_fixture` and `rust_test` to their absolute paths. Use the
+same pinned TS setup described above.
+
+```sh
+cargo test --locked --offline --features experimental-auth --test brc105_authenticated --no-run
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGE_BOX_ROUTE_PRICES_JSON='{"/sendMessage":55}' MESSAGEBOX_BRC105_HTTP_FIXTURE="$server_fixture" MESSAGEBOX_BRC105_RUST_CLIENT="$rust_test" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_loopback.ts
+```
+
+The test listeners bind exclusively to 127.0.0.1. Wallet preparation,
+submission and acceptance use fabricated transactions and synthetic
+results.

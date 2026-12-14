@@ -1,8 +1,8 @@
 // Public, unsigned fixture using a fabricated previous output.
 import { LockingScript, Transaction, UnlockingScript, type CreateActionOutput } from '@bsv/sdk'
 
-export function syntheticAction(outputs: readonly CreateActionOutput[]) {
-  const origin = new Transaction(1, [], [{ satoshis: 1000, lockingScript: LockingScript.fromHex('51') }])
+export function syntheticAction(outputs: readonly CreateActionOutput[], sourceScript = '51') {
+  const origin = new Transaction(1, [], [{ satoshis: 1000, lockingScript: LockingScript.fromHex(sourceScript) }])
   const tx = new Transaction(1, [{
     sourceTransaction: origin,
     sourceOutputIndex: 0,

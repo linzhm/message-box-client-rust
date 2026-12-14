@@ -1,0 +1,315 @@
+// Actual authenticated protocol over a disposable 127.0.0.1 fixture.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import express from 'express'
+import { createAuthMiddleware } from '@reference/auth'
+import { createPaymentMiddleware } from '@reference/payment'
+import { calculateConfiguredRequestPrice } from '@reference/pricing'
+import { KnexPaymentReplayStore } from '@reference/payment-replay'
+import { postAuth } from '@reference/routes'
+import { bindMessageBoxRuntime } from '@reference/runtime'
+import { createInteropDatabase } from './test_database'
+import { createInterface } from 'node:readline'
+import {
+  AuthFetch, Beef, P2PKH, PrivateKey, ProtoWallet, PublicKey,
+  type CreateActionArgs,
+} from '@bsv/sdk'
+import { syntheticAction } from './synthetic_payment'
+
+const publicIdentity = (scalar: number) => new PrivateKey(scalar).toPublicKey().toString()
+const operator = publicIdentity(3)
+const recipient = publicIdentity(4)
+const list = { messageBox: 'request-payment', limit: 1 }
+const paymentPrice = 55
+type SentPayment = { payment?: string, contentType: string, body: RequestInit['body'] }
+
+async function assertReplay(auth: AuthFetch, url: string, options: Record<string, unknown>, wire: SentPayment) {
+  const replay = await auth.fetch(url, {
+    ...options, allowPayments: false,
+    headers: {
+      'content-type': wire.contentType,
+      ...(wire.payment === undefined ? {} : { 'x-bsv-payment': wire.payment }),
+    },
+    body: wire.body as string | Uint8Array,
+  })
+  assert.equal(replay.status, 409)
+  assert.equal((await replay.json()).code, 'ERR_PAYMENT_REPLAYED')
+  assert.equal(replay.headers.has('x-bsv-payment-satoshis-paid'), false)
+}
+
+async function fixture(mode: 'header' | 'multipart') {
+  const directory = await mkdtemp(join(tmpdir(), 'messagebox-brc105-'))
+  const executable = process.env.MESSAGEBOX_BRC105_HTTP_FIXTURE
+  assert(executable)
+  const child = spawn(executable, [], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+    env: { AUTH_TEST_DB: join(directory, 'fixture.sqlite'), AUTH_TEST_REQUEST_PAYMENT: mode },
+  })
+  const completed = once(child, 'exit')
+  const lines = createInterface({ input: child.stdout })
+  try {
+    const received = await Promise.race([
+      once(lines, 'line').then(([port]) => Number(port)),
+      completed.then(([code]) => { throw new Error(`fixture exited early (${code})`) }),
+    ])
+    assert(Number.isInteger(received) && received > 0)
+    const origin = `http://127.0.0.1:${received}`
+    await exercise(origin, mode, 'Rust', mode === 'multipart')
+  } finally {
+    lines.close()
+    child.kill()
+    await completed
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+async function exercise(origin: string, mode: 'header' | 'multipart', runtime: 'Rust' | 'TS', mixed: boolean) {
+  let prepared: ReturnType<typeof syntheticAction> | undefined
+  let preparationCount = 0
+  let syntheticSubmitCount = 0
+  const wallet = new ProtoWallet(new PrivateKey(2))
+  wallet.abortAction = async () => { throw new Error('unexpected fixture rollback') }
+  wallet.createAction = async (args: CreateActionArgs) => {
+    if (args.options?.sendWith !== undefined) {
+      assert.deepEqual(args.options.sendWith, [prepared?.txid])
+      assert.equal(args.options.acceptDelayedBroadcast, false)
+      syntheticSubmitCount++
+      return { sendWithResults: [{ txid: prepared!.txid, status: 'unproven' }] }
+    }
+    preparationCount++
+    assert.equal(args.options?.noSend, true)
+    assert.equal(args.options?.randomizeOutputs, false)
+    assert(args.outputs)
+    assert.equal(args.outputs.length, 1)
+    assert.equal(args.outputs[0].satoshis, paymentPrice)
+    prepared = syntheticAction(args.outputs)
+    return prepared
+  }
+
+  let sentPayment: SentPayment | undefined
+  const local: typeof fetch = async (url, init) => {
+    assert.equal(new URL(String(url)).origin, origin)
+    const headers = new Headers(init?.headers)
+    const payment = headers.get('x-bsv-payment') ?? undefined
+    const contentType = headers.get('content-type') ?? ''
+    if (payment || contentType.startsWith('multipart/form-data;')) {
+      sentPayment = { payment, contentType, body: init?.body }
+    }
+    return fetch(url, { ...init, redirect: 'error' })
+  }
+  const auth = new AuthFetch(wallet as any, undefined, undefined, undefined, { responseTimeoutMs: 3000 }, local)
+  const options = {
+    method: 'POST', expectedIdentityKey: operator, requireMutualAuth: true,
+    headers: { 'content-type': 'application/json' },
+    paymentRetryAttempts: 1,
+    paymentTransport: mode === 'multipart' ? { maxPaymentHeaderBytes: 64 } : {},
+  }
+  const listUrl = origin + '/listMessages'
+  const inquiry = await auth.fetch(listUrl, { ...options, body: JSON.stringify(list), allowPayments: false })
+  assert.equal(inquiry.status, 402)
+  assert.equal(inquiry.headers.get('x-bsv-payment-satoshis-required'), '55')
+  assert.equal(inquiry.headers.get('x-bsv-payment-transports'), mode === 'multipart' ? 'header,multipart' : 'header')
+  assert.equal(preparationCount, 0)
+
+  const paid = await auth.fetch(listUrl, { ...options, body: JSON.stringify(list) })
+  assert.equal(paid.status, 200)
+  assert.equal(paid.headers.get('x-bsv-payment-satoshis-paid'), '55')
+  assert.deepEqual((await paid.json()).messages, [])
+  assert(sentPayment)
+  const wire = sentPayment
+  assert.equal(wire.contentType.startsWith('multipart/form-data;'), mode === 'multipart')
+  assert.equal(wire.payment === undefined, mode === 'multipart')
+  assert.equal(preparationCount, 1)
+  assert.equal(syntheticSubmitCount, 1)
+  await assertReplay(auth, listUrl, options, wire)
+  assert.equal(preparationCount, 1)
+
+  if (mixed) {
+    await exerciseRecipientFee(auth, origin, options, local, () => sentPayment)
+    assert.equal(preparationCount, 2)
+    assert.equal(syntheticSubmitCount, 2)
+  }
+  console.log(`TS AuthFetch → ${runtime} signed HTTP ${mode}: 402, 55-sat receipt, 409 exact payment replay`)
+}
+
+async function exerciseRecipientFee(
+  auth: AuthFetch, origin: string, options: Record<string, unknown>,
+  local: typeof fetch, lastPayment: () => SentPayment | undefined,
+) {
+  const quote = await auth.fetch(`${origin}/permissions/quote?recipient=${recipient}&messageBox=paidbox`, {
+    expectedIdentityKey: operator, allowPayments: false,
+  })
+  assert.equal(quote.status, 200)
+  assert.deepEqual((await quote.json()).quote, { deliveryFee: 7, recipientFee: 19 })
+
+  const derivationPrefix = Buffer.from('public synthetic recipient prefix').toString('base64')
+  const derivationSuffix = Buffer.from('public synthetic recipient suffix').toString('base64')
+  const anyone = new ProtoWallet('anyone')
+  const child = await anyone.getPublicKey({
+    protocolID: [2, '3241645161d8'],
+    keyID: `${derivationPrefix} ${derivationSuffix}`,
+    counterparty: recipient,
+  })
+  const lockingScript = new P2PKH().lock(PublicKey.fromString(child.publicKey).toAddress()).toHex()
+  const { tx } = syntheticAction([{ satoshis: 19, lockingScript, outputDescription: 'Recipient message fee' }], '52')
+  const message = {
+    messageId: 'brc105-recipient-fee', messageBox: 'paidbox', recipient,
+    body: 'public synthetic delivery body',
+  }
+  const payment = {
+    tx, description: 'MessageBox delivery payment',
+    outputs: [{
+      outputIndex: 0, protocol: 'wallet payment',
+      paymentRemittance: {
+        derivationPrefix, derivationSuffix,
+        senderIdentityKey: publicIdentity(1),
+      },
+    }],
+  }
+  const sent = await auth.fetch(origin + '/sendMessage', { ...options, body: JSON.stringify({ message, payment }) })
+  assert.equal(sent.status, 200)
+  assert.equal(sent.headers.get('x-bsv-payment-satoshis-paid'), '55')
+  assert.equal((await sent.json()).results[0].messageId, message.messageId)
+  const wire = lastPayment()
+  assert(wire)
+  await assertReplay(auth, origin + '/sendMessage', options, wire)
+  const receiverWallet = new ProtoWallet(new PrivateKey(4))
+  const receiver = new AuthFetch(receiverWallet as any, undefined, undefined, undefined, { responseTimeoutMs: 3000 }, local)
+  const readOptions = {
+    method: 'POST', allowPayments: false, expectedIdentityKey: operator,
+    headers: { 'content-type': 'application/json' },
+  }
+  const listed = await receiver.fetch(origin + '/listMessages', { ...readOptions, body: JSON.stringify({ messageBox: message.messageBox }) })
+  assert.equal(listed.status, 200)
+  const read = (await listed.json()).messages[0]
+  assert.equal(read.messageId, message.messageId)
+  const envelope = JSON.parse(read.body)
+  assert.equal(envelope.message, message.body)
+  assert.deepEqual(envelope.payment.tx, tx)
+  assert.deepEqual(envelope.payment.outputs, payment.outputs)
+  const derived = await receiverWallet.getPublicKey({
+    protocolID: [2, '3241645161d8'], keyID: `${derivationPrefix} ${derivationSuffix}`,
+    forSelf: true, counterparty: 'anyone',
+  })
+  assert.equal(new P2PKH().lock(PublicKey.fromString(derived.publicKey).toAddress()).toHex(), lockingScript)
+  receiverWallet.internalizeAction = async args => {
+    assert.deepEqual(args.tx, tx)
+    assert.deepEqual(args.outputs, payment.outputs)
+    return { accepted: true, isMerge: false }
+  }
+  const accepted = await receiverWallet.internalizeAction(envelope.payment)
+  assert.equal(accepted.accepted, true)
+  const ack = await receiver.fetch(origin + '/acknowledgeMessage', {
+    ...readOptions, body: JSON.stringify({ messageIds: [message.messageId] }),
+  })
+  assert.equal(ack.status, 200)
+  const after = await receiver.fetch(origin + '/listMessages', { ...readOptions, body: JSON.stringify({ messageBox: message.messageBox }) })
+  assert.deepEqual((await after.json()).messages, [])
+  console.log('Combined request and recipient fees: legacy quote 7 sats, 55-sat request receipt, recipient-only 19-sat remittance and ack')
+}
+
+async function tsFixture(rustClient: string, mode: 'header' | 'multipart') {
+  const directory = await mkdtemp(join(tmpdir(), 'messagebox-brc105-ts-'))
+  const db = await createInteropDatabase()
+  const wallet = new ProtoWallet(new PrivateKey(3))
+  const replayStore = new KnexPaymentReplayStore(db)
+  try {
+    await db.schema.createTable('payment_replays', table => {
+      table.string('transaction_id').primary()
+      table.timestamp('created_at').notNullable()
+      table.timestamp('expires_at').nullable()
+    })
+    await db('server_fees').insert({ message_box: 'paidbox', delivery_fee: 7 })
+    await db('message_permissions').insert({ recipient, sender: null, sender_scope: '', message_box: 'paidbox', recipient_fee: 19 })
+    bindMessageBoxRuntime({
+      knex: db, wallet, paymentReplayStore: replayStore,
+      async paymentTransactionVerifier(bytes) {
+        return Beef.fromBinaryStrict(bytes).atomicTxid !== undefined
+      },
+    })
+    wallet.internalizeAction = async args => {
+      assert.equal(args.description, 'Payment for request')
+      assert.equal(args.outputs.length, 1)
+      const output = args.outputs[0]
+      assert.equal(output.outputIndex, 0)
+      assert.equal(output.protocol, 'wallet payment')
+      const remittance = output.paymentRemittance!
+      assert.equal(remittance.senderIdentityKey, publicIdentity(2))
+      const child = await wallet.getPublicKey({
+        protocolID: [2, '3241645161d8'], forSelf: true,
+        keyID: `${remittance.derivationPrefix} ${remittance.derivationSuffix}`,
+        counterparty: remittance.senderIdentityKey,
+      })
+      const beef = Beef.fromBinaryStrict(args.tx)
+      const actual = beef.findTxid(beef.atomicTxid!)!.tx!.outputs[0]
+      assert.equal(actual.satoshis, 55)
+      assert.equal(actual.lockingScript.toHex(), new P2PKH().lock(PublicKey.fromString(child.publicKey).toAddress()).toHex())
+      return { accepted: true, isMerge: false }
+    }
+
+    const app = express()
+    if (mode === 'header') app.use(express.json())
+    app.use(createAuthMiddleware({ wallet: wallet as any, captureRawBody: mode === 'multipart' }))
+    app.use(createPaymentMiddleware({
+      wallet: wallet as any, replayStore, enableMultipart: mode === 'multipart',
+      calculateRequestPrice: request => request.path === '/sendMessage'
+        || request.path === '/listMessages' && request.body?.messageBox === list.messageBox
+        ? calculateConfiguredRequestPrice(request) : 0,
+    }))
+    for (const route of postAuth) {
+      if (route.type === 'post') app.post(route.path, route.func as never)
+      else if (route.type === 'get') app.get(route.path, route.func as never)
+    }
+    const listener = app.listen(0, '127.0.0.1')
+    try {
+      await once(listener, 'listening')
+      const address = listener.address()
+      assert(address && typeof address !== 'string')
+      const origin = `http://127.0.0.1:${address.port}`
+      if (mode === 'header') await exercise(origin, 'header', 'TS', true)
+      const auth = new AuthFetch(new ProtoWallet(new PrivateKey(2)) as any)
+      const url = origin + '/listMessages'
+      const response = await auth.fetch(url, {
+        method: 'POST', expectedIdentityKey: operator, allowPayments: false,
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(list),
+      })
+      assert.equal(response.status, 402)
+      const input = join(directory, 'challenge.json')
+      await writeFile(input, JSON.stringify({
+        url, operator, body: list, status: response.status, multipart: mode === 'multipart',
+        headers: Object.fromEntries(response.headers),
+      }))
+      const child = spawn(rustClient, ['--ignored', '--exact', 'prepared_header_round_trips_through_pinned_ts_authentication'], {
+        stdio: 'inherit',
+        env: { MESSAGEBOX_BRC105_HTTP_CHALLENGE: input },
+      })
+      const [code] = await once(child, 'exit')
+      assert.equal(code, 0)
+      console.log(`Rust SDK → pinned TS signed HTTP ${mode}: 55-sat receipt and 409 exact payment replay`)
+    } finally {
+      listener.closeAllConnections()
+      await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()))
+    }
+  } finally {
+    await db.destroy()
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+async function main() {
+  await fixture('header')
+  await fixture('multipart')
+  const rustClient = process.env.MESSAGEBOX_BRC105_RUST_CLIENT
+  if (rustClient) {
+    await tsFixture(rustClient, 'header')
+    await tsFixture(rustClient, 'multipart')
+  }
+}
+main().catch(error => {
+  console.error(error)
+  process.exitCode = 1
+})

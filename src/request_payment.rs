@@ -7,7 +7,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bsv::{
-    primitives::public_key::PublicKey,
+    primitives::{public_key::PublicKey, random::random_bytes},
     wallet::interfaces::{CreateActionOptions, CreateActionOutput, WalletInterface},
 };
 use serde_json::json;
@@ -28,6 +28,7 @@ pub struct RequestPaymentPlan {
     operator: String,
     prefix: String,
     suffix: String,
+    multipart: bool,
     output: CreateActionOutput,
 }
 
@@ -46,13 +47,13 @@ impl RequestPaymentPlan {
     ) -> Result<Self, Error> {
         key(expected_operator)?;
         let transports = challenge.transports.unwrap_or("header");
+        let offers = |name| transports.split(',').any(|value| value.trim() == name);
+        let multipart = request.method == "POST" && offers("multipart");
         if challenge.status != 402
             || challenge.authenticated_operator != expected_operator
             || challenge.version != "1.0"
             || transports.len() > 256
-            || !transports
-                .split(',')
-                .any(|transport| transport.trim() == "header")
+            || !offers("header")
             || !canonical_base64(challenge.derivation_prefix)
             || !canonical_base64(suffix)
         {
@@ -70,6 +71,7 @@ impl RequestPaymentPlan {
             operator: expected_operator.to_owned(),
             prefix: prefix.to_owned(),
             suffix: suffix.to_owned(),
+            multipart,
             output: CreateActionOutput {
                 satoshis,
                 locking_script: Some(script),
@@ -113,6 +115,7 @@ impl RequestPaymentPlan {
             request: self.request,
             operator: self.operator,
             satoshis: self.output.satoshis,
+            permits_multipart: self.multipart,
             header: json!({
                 "derivationPrefix": self.prefix,
                 "derivationSuffix": self.suffix,
@@ -127,6 +130,7 @@ pub struct BoundRequestPayment {
     request: Request,
     operator: String,
     satoshis: u64,
+    permits_multipart: bool,
     header: String,
 }
 
@@ -140,6 +144,61 @@ impl BoundRequestPayment {
         ("x-bsv-payment", &self.header)
     }
 
+    /// Encode the BRC-118 JSON application body and payment as an exact, bounded
+    /// frame. The adapter must sign both these bytes and the full Content-Type.
+    pub fn multipart(&self) -> Result<MultipartRequestPayment<'_>, Error> {
+        const MAX_BODY: usize = 4 * 1024 * 1024;
+        if !self.permits_multipart {
+            return Err(invalid(
+                "the bound request does not offer multipart payment",
+            ));
+        }
+        let body = self.request.body.as_deref().unwrap_or_default();
+        let boundary = format!(
+            "bsv-payment-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random_bytes(24))
+        );
+        let delimiter = format!("--{boundary}");
+        let payment_part = format!(
+            "{delimiter}\r\nContent-Disposition: form-data; name=\"x-bsv-payment\"\r\nContent-Type: application/json\r\n\r\n{}\r\n",
+            self.header
+        );
+        let body_part = format!(
+            "{delimiter}\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: application/json\r\n\r\n"
+        );
+        let closing = format!("{delimiter}--\r\n");
+        let length = payment_part.len()
+            + closing.len()
+            + self
+                .request
+                .body
+                .as_ref()
+                .map_or(0, |_| body_part.len() + body.len() + 2);
+        if length > MAX_BODY
+            || body
+                .windows(delimiter.len())
+                .any(|bytes| bytes == delimiter.as_bytes())
+            || self.header.contains(&delimiter)
+        {
+            return Err(invalid(
+                "multipart payment exceeds its bounds or collides with its boundary",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(length);
+        bytes.extend_from_slice(payment_part.as_bytes());
+        if self.request.body.is_some() {
+            bytes.extend_from_slice(body_part.as_bytes());
+            bytes.extend_from_slice(body);
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(closing.as_bytes());
+        Ok(MultipartRequestPayment {
+            request: &self.request,
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            body: bytes,
+        })
+    }
+
     /// Check the receipt independently of the application response status.
     pub fn validate_receipt(&self, authenticated_operator: &str, paid: &str) -> Result<(), Error> {
         if authenticated_operator != self.operator || positive_amount(paid) != Some(self.satoshis) {
@@ -147,6 +206,12 @@ impl BoundRequestPayment {
         }
         Ok(())
     }
+}
+
+pub struct MultipartRequestPayment<'a> {
+    pub request: &'a Request,
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 fn canonical_base64(value: &str) -> bool {

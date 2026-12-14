@@ -42,8 +42,29 @@ impl RecipientPaymentPlan {
                 "expected a positive recipient-only fee within the payment limit",
             ));
         }
+        Self::for_recipient_fee(recipient, quote.recipient_fee as u64).await
+    }
+
+    /// Plan the recipient's body fee when the caller has explicitly chosen
+    /// BRC-105 request pricing for the host. The TS quote reports its stored
+    /// legacy delivery fee even though the priced send route suppresses it.
+    /// Authorize the separate BRC-105 request fee through its own challenge.
+    pub async fn for_request_pricing(
+        quote: &Quote,
+        recipient: &str,
+        maximum_recipient_fee: u32,
+    ) -> Result<Self, Error> {
+        if quote.recipient_fee <= 0 || quote.recipient_fee as u32 > maximum_recipient_fee {
+            return Err(invalid(
+                "expected a positive recipient fee within the payment limit",
+            ));
+        }
+        Self::for_recipient_fee(recipient, quote.recipient_fee as u64).await
+    }
+
+    async fn for_recipient_fee(recipient: &str, satoshis: u64) -> Result<Self, Error> {
         let (recipient, output, remittance) =
-            planned_recipient_output(recipient, quote.recipient_fee as u64, 0).await?;
+            planned_recipient_output(recipient, satoshis, 0).await?;
         Ok(Self {
             recipient,
             output,
