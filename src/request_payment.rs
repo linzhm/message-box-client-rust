@@ -22,6 +22,33 @@ pub struct PaymentChallenge<'a> {
     pub transports: Option<&'a str>,
 }
 
+impl PaymentChallenge<'_> {
+    pub(crate) fn options_for(
+        &self,
+        request: &Request,
+        expected_operator: &str,
+        maximum_payment: u64,
+    ) -> Result<(u64, bool), Error> {
+        key(expected_operator)?;
+        let transports = self.transports.unwrap_or("header");
+        let offers = |name| transports.split(',').any(|value| value.trim() == name);
+        let multipart = request.method == "POST" && offers("multipart");
+        if self.status != 402
+            || self.authenticated_operator != expected_operator
+            || self.version != "1.0"
+            || transports.len() > 256
+            || !offers("header")
+            || !canonical_base64(self.derivation_prefix)
+        {
+            return Err(invalid("invalid authenticated BRC-105 header challenge"));
+        }
+        let satoshis = positive_amount(self.satoshis_required)
+            .filter(|amount| *amount <= maximum_payment)
+            .ok_or_else(|| invalid("BRC-105 price is invalid or exceeds the cap"))?;
+        Ok((satoshis, multipart))
+    }
+}
+
 /// One authorized output and the original request, held together across retry.
 pub struct RequestPaymentPlan {
     request: Request,
@@ -45,23 +72,11 @@ impl RequestPaymentPlan {
         wallet: &impl WalletInterface,
         originator: Option<&str>,
     ) -> Result<Self, Error> {
-        key(expected_operator)?;
-        let transports = challenge.transports.unwrap_or("header");
-        let offers = |name| transports.split(',').any(|value| value.trim() == name);
-        let multipart = request.method == "POST" && offers("multipart");
-        if challenge.status != 402
-            || challenge.authenticated_operator != expected_operator
-            || challenge.version != "1.0"
-            || transports.len() > 256
-            || !offers("header")
-            || !canonical_base64(challenge.derivation_prefix)
-            || !canonical_base64(suffix)
-        {
-            return Err(invalid("invalid authenticated BRC-105 header challenge"));
+        let (satoshis, multipart) =
+            challenge.options_for(&request, expected_operator, maximum_payment)?;
+        if !canonical_base64(suffix) {
+            return Err(invalid("invalid BRC-105 derivation suffix"));
         }
-        let satoshis = positive_amount(challenge.satoshis_required)
-            .filter(|amount| *amount <= maximum_payment)
-            .ok_or_else(|| invalid("BRC-105 price is invalid or exceeds the cap"))?;
         let payee = PublicKey::from_string(expected_operator)
             .map_err(|_| invalid("invalid BRC-105 operator identity"))?;
         let prefix = challenge.derivation_prefix;
@@ -221,7 +236,7 @@ fn canonical_base64(value: &str) -> bool {
             .is_ok_and(|bytes| STANDARD.encode(bytes) == value)
 }
 
-fn positive_amount(value: &str) -> Option<u64> {
+pub(crate) fn positive_amount(value: &str) -> Option<u64> {
     if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }

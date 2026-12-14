@@ -41,13 +41,16 @@ async function assertReplay(auth: AuthFetch, url: string, options: Record<string
   assert.equal(replay.headers.has('x-bsv-payment-satoshis-paid'), false)
 }
 
-async function fixture(mode: 'header' | 'multipart') {
+async function fixture(mode: 'header' | 'multipart', paidClient?: string, runtimePricing = false) {
   const directory = await mkdtemp(join(tmpdir(), 'messagebox-brc105-'))
   const executable = process.env.MESSAGEBOX_BRC105_HTTP_FIXTURE
   assert(executable)
   const child = spawn(executable, [], {
     stdio: ['ignore', 'pipe', 'inherit'],
-    env: { AUTH_TEST_DB: join(directory, 'fixture.sqlite'), AUTH_TEST_REQUEST_PAYMENT: mode },
+    env: {
+      AUTH_TEST_DB: join(directory, 'fixture.sqlite'),
+      AUTH_TEST_REQUEST_PAYMENT: runtimePricing ? `runtime-${mode}` : mode,
+    },
   })
   const completed = once(child, 'exit')
   const lines = createInterface({ input: child.stdout })
@@ -58,7 +61,8 @@ async function fixture(mode: 'header' | 'multipart') {
     ])
     assert(Number.isInteger(received) && received > 0)
     const origin = `http://127.0.0.1:${received}`
-    await exercise(origin, mode, 'Rust', mode === 'multipart')
+    if (paidClient) await exercisePaidClient(paidClient, origin, mode, !runtimePricing)
+    else await exercise(origin, mode, 'Rust', mode === 'multipart')
   } finally {
     lines.close()
     child.kill()
@@ -212,7 +216,7 @@ async function exerciseRecipientFee(
   console.log('Combined request and recipient fees: legacy quote 7 sats, 55-sat request receipt, recipient-only 19-sat remittance and ack')
 }
 
-async function tsFixture(rustClient: string, mode: 'header' | 'multipart') {
+async function tsFixture(rustClient: string, mode: 'header' | 'multipart', automatic = false) {
   const directory = await mkdtemp(join(tmpdir(), 'messagebox-brc105-ts-'))
   const db = await createInteropDatabase()
   const wallet = new ProtoWallet(new PrivateKey(3))
@@ -270,6 +274,10 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart') {
       const address = listener.address()
       assert(address && typeof address !== 'string')
       const origin = `http://127.0.0.1:${address.port}`
+      if (automatic) {
+        await exercisePaidClient(rustClient, origin, mode, true)
+        return
+      }
       if (mode === 'header') await exercise(origin, 'header', 'TS', true)
       const auth = new AuthFetch(new ProtoWallet(new PrivateKey(2)) as any)
       const url = origin + '/listMessages'
@@ -300,7 +308,29 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart') {
   }
 }
 
+async function exercisePaidClient(executable: string, origin: string, mode: 'header' | 'multipart', mixed: boolean) {
+  const child = spawn(executable, ['--ignored', '--exact', 'ordinary_client_negotiates_once_and_checks_the_signed_receipt'], {
+    stdio: 'inherit',
+    env: {
+      MESSAGEBOX_PAID_HTTP_ORIGIN: origin,
+      MESSAGEBOX_PAID_HTTP_MODE: mode,
+      ...(mixed ? { MESSAGEBOX_PAID_HTTP_MIXED: '1' } : {}),
+    },
+  })
+  const [code] = await once(child, 'exit')
+  assert.equal(code, 0)
+  console.log(`Ordinary Rust Client: ${mode}, disabled/over-cap refusal, one authorized payment and receipt, 409 exact replay${mixed ? ', recipient-only body fee and ack' : ''}`)
+}
+
 async function main() {
+  const paidClient = process.env.MESSAGEBOX_BRC105_PAID_CLIENT
+  if (paidClient) {
+    await fixture('header', paidClient, true)
+    await fixture('multipart', paidClient)
+    await tsFixture(paidClient, 'header', true)
+    await tsFixture(paidClient, 'multipart', true)
+    return
+  }
   await fixture('header')
   await fixture('multipart')
   const rustClient = process.env.MESSAGEBOX_BRC105_RUST_CLIENT

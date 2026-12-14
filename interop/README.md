@@ -269,3 +269,48 @@ ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGE_BOX_ROUTE_PR
 The test listeners bind exclusively to 127.0.0.1. Wallet preparation,
 submission and acceptance use fabricated transactions and synthetic
 results.
+
+### Automatic payment from the typed Client
+
+`PaidAuthFetch` is the explicit request-payment transport under
+`experimental-auth`. The application supplies the expected origin and
+authenticated server key and a BRC-100 wallet. Without a grant, the
+transport returns the authenticated `402` without invoking a spending
+operation. To authorize a single 55-sat poll:
+
+```rust,ignore
+let grant = RequestChargeAuthorization::new(
+    "POST", "/listMessages", 55, PaymentTransport::Automatic,
+)?;
+let auth = PaidAuthFetch::new(origin, server_identity, wallet)?.authorize_once(grant)?;
+let client = Client::new(origin, auth)?;
+let page = client.list(&request).await?;
+let receipt = client.request_payment_receipt()?;
+```
+
+The transport uses the SDK Peer for authentication, preserves the full
+multipart Content-Type and keeps each exchange on the configured origin.
+After validating the signed challenge and cap, it asks the wallet to
+prepare the output with `noSend`, verifies the BEEF, then requests
+`sendWith` for that transaction. It retries the HTTP request once and
+verifies the signed paid amount. If the outcome is uncertain, the grant
+stays consumed and the error carries the transaction ID. After confirmed
+wallet submission, `repeat_submitted_request` sends the saved evidence
+and body without another spending operation.
+
+Build the test below and set `paid_test` to the reported test binary path.
+Use the same pinned TS setup and `server_fixture` as above.
+
+```sh
+cargo test --locked --offline --features experimental-auth --test brc105_paid_client --no-run
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=true MESSAGE_BOX_ROUTE_PRICES_JSON='{"/sendMessage":55}' MESSAGEBOX_BRC105_HTTP_FIXTURE="$server_fixture" MESSAGEBOX_BRC105_PAID_CLIENT="$paid_test" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_loopback.ts
+```
+
+Before spending, a priced send rejects a body that still carries a legacy
+operator remittance. A recipient-only body payment remains eligible.
+
+This runs ordinary Client list and mixed-fee send against the pinned TS
+and Rust loopback adapters with public test identities. It covers no
+grant, an insufficient cap, a single synthetic payment, signed receipts
+and exact replay. Certificate negotiation, the TS SDK's configurable
+internal retries and known-transaction-ID hint are outside this entry.

@@ -1,8 +1,12 @@
 //! Typed MessageBox wire client. See README for authentication interoperability limits.
 //! Applications own encryption, wallet actions, acknowledgement and retries.
+#[cfg(feature = "experimental-auth")]
+pub mod paid_auth_fetch;
 mod recipient_batch;
 mod recipient_payment;
 pub mod request_payment;
+#[cfg(feature = "experimental-auth")]
+mod signed_http;
 mod single_payment;
 pub mod transport;
 pub mod types;
@@ -38,6 +42,9 @@ pub enum Error {
     ResponseTooLarge,
     #[error("wallet failed: {0}")]
     Wallet(String),
+    #[cfg(feature = "experimental-auth")]
+    #[error("request payment {transaction_id} requires reconciliation")]
+    RequestPaymentOutcomeUnknown { transaction_id: String },
     #[error("the recipient wallet did not accept the payment")]
     PaymentNotAccepted,
     #[error("unexpected response: {0}")]
@@ -51,6 +58,14 @@ pub struct Client<T> {
 }
 impl<T: Transport> Client<T> {
     pub fn new(origin: &str, transport: T) -> Result<Self, Error> {
+        Ok(Self {
+            origin: Self::parse_origin(origin)?,
+            transport,
+            max_response_bytes: 8 * 1024 * 1024,
+        })
+    }
+    /// Limit decoding after transport buffering; the SDK does not expose a streaming cap.
+    pub(crate) fn parse_origin(origin: &str) -> Result<Url, Error> {
         let url = Url::parse(origin).map_err(|e| Error::InvalidInput(e.to_string()))?;
         let local = match url.host() {
             Some(url::Host::Domain("localhost")) => true,
@@ -68,13 +83,9 @@ impl<T: Transport> Client<T> {
         {
             return Err(invalid("origin must be HTTPS (or loopback HTTP), without credentials, path, query or fragment"));
         }
-        Ok(Self {
-            origin: url,
-            transport,
-            max_response_bytes: 8 * 1024 * 1024,
-        })
+        Ok(url)
     }
-    /// Limit decoding after transport buffering; the SDK does not expose a streaming cap.
+
     pub fn with_response_limit(mut self, bytes: usize) -> Self {
         self.max_response_bytes = bytes;
         self

@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::HashSet, future::Future};
 
-const ANYONE: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+pub(crate) const ANYONE: &str =
+    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 const DESCRIPTION: &str = "MessageBox delivery payment";
 const MAX_LISTED_OUTPUTS: usize = 101;
 const MAX_ATOMIC_BEEF_BYTES: usize = 16 * 1024 * 1024;
