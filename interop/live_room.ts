@@ -1,31 +1,60 @@
 // The pinned application owns all room control, delivery and authentication.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { createServer as secureServer } from 'node:https'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { X509Certificate } from 'node:crypto'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { createInterface } from 'node:readline'
 import type { Socket } from 'node:net'
 import { PrivateKey, ProtoWallet } from '@bsv/sdk'
 import { attachMessageBoxWebSockets, closeMessageBoxWebSockets, createMessageBoxContext } from '@reference/compose'
 import { createInteropDatabase } from './test_database'
 
-async function main() {
+function certificate(dir: string) {
+  const file = join(dir, 'key.pem')
+  const cert = execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt',
+    'ec_paramgen_curve:P-256', '-nodes', '-days', '1', '-keyout', file,
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+    '-addext', 'basicConstraints=critical,CA:FALSE'])
+  writeFileSync(join(dir, 'root.der'), new X509Certificate(cert).raw)
+  return { key: readFileSync(file), cert }
+}
+
+async function run(mode: string, dir: string) {
   const executable = process.env.LIVE_TEST
   assert(executable)
   const db = await createInteropDatabase()
   const wallet = new ProtoWallet(new PrivateKey(3))
-  const server = createServer()
+  const server = mode === 'tls' ? secureServer(certificate(dir)) : createServer()
+  const upgrades: Socket[] = []
+  const polling = new Set<string>()
+  const sessions = new Set<string>()
   const sockets: Socket[] = []
   server.on('connection', socket => sockets.push(socket))
   const io = attachMessageBoxWebSockets(server, createMessageBoxContext({ knex: db, wallet }))
   assert(io)
+  server.prependListener('request', req => {
+    const query = new URL(req.url!, 'http://127.0.0.1').searchParams
+    const sid = query.get('sid')
+    if (query.get('transport') === 'polling' && sid) polling.add(sid)
+  })
+  server.prependListener('upgrade', (req, socket) => {
+    upgrades.push(socket as Socket)
+    const query = new URL(req.url!, 'http://127.0.0.1').searchParams
+    const sid = query.get('sid')
+    if (sid && polling.has(sid)) sessions.add(sid)
+  })
   try {
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()
     assert(address && typeof address !== 'string')
     const child = spawn(executable, ['--ignored', '--exact', 'encrypted_room_rejoins_after_drop', '--nocapture'], {
-      stdio: ['ignore', 'pipe', 'inherit'], env: { LIVE_ADDR: '127.0.0.1:' + address.port },
+      stdio: ['ignore', 'pipe', 'inherit'], env: { LIVE_MODE: mode, LIVE_ROOT: join(dir, 'root.der'), LIVE_ADDR: '127.0.0.1:' + address.port },
       timeout: 60000,
     })
     const exited = once(child, 'exit')
@@ -33,17 +62,19 @@ async function main() {
     for await (const line of createInterface({ input: child.stdout })) {
       console.log(line)
       if (line === 'DROP_SECOND_CONNECTION') {
-        assert.equal(sockets.length, 2)
-        sockets[1].destroy()
+        assert.equal(upgrades.length, 2)
+        upgrades[1].destroy()
         dropped = true
       }
     }
     const [code] = await exited
     assert.equal(code, 0)
     assert(dropped)
-    assert.equal(sockets.length, 3)
+    assert.equal(upgrades.length, 3)
+    assert.equal(sessions.size, mode === 'direct' ? 0 : 3)
     const rows = await db('messages').select('body', 'messageId', 'sender', 'recipient')
-    assert.deepEqual(rows.map(row => row.messageId).sort(), ['after-ab','after-ba','before-ab','before-ba'])
+    assert.deepEqual(rows.map(row => row.messageId).sort(), ['after-ab','after-ba','after-extra-ab','after-extra-ba',
+      'before-ab','before-ba','before-extra-ab','before-extra-ba'])
     for (const row of rows) {
       const stored = JSON.parse(row.body)
       assert.equal(stored.payment, undefined)
@@ -59,7 +90,7 @@ async function main() {
       })
       assert.equal(Buffer.from(plaintext).toString('utf8'), 'synthetic-' + row.messageId)
     }
-    console.log('PASS four stored ciphertexts, two Rust listeners, one transport reconnect')
+    console.log('PASS', mode, 'eight ciphertexts, two rooms per listener, one reconnect')
   } finally {
     for (const socket of sockets) socket.destroy()
     await closeMessageBoxWebSockets(io)
@@ -67,4 +98,13 @@ async function main() {
     await db.destroy()
   }
 }
+async function main() {
+  const dir = mkdtempSync(join(tmpdir(), 'live-loopback-'))
+  try {
+    for (const mode of ['direct', 'upgrade', 'tls']) await run(mode, dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 main().catch(error => { console.error(error); process.exitCode = 1 })

@@ -37,12 +37,21 @@ fn other(identity: &str) -> Result<Counterparty, Error> {
     })
 }
 
+/// Loopback transport selection. TLS trusts only the supplied DER root.
+#[derive(Clone)]
+pub enum LiveTransport {
+    Direct,
+    PollingUpgrade,
+    TlsUpgrade { root_der: Vec<u8> },
+}
+
 /// A decrypted event from one joined inbox. A new Joined means there may
 /// be missed deliveries, which the caller can reconcile using HTTP list.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LiveEvent {
     Joined,
     Message {
+        message_box: String,
         sender: String,
         message_id: String,
         body: String,
@@ -50,15 +59,17 @@ pub enum LiveEvent {
 }
 
 struct Outbound {
+    name: String,
     recipient: String,
     id: String,
     body: String,
     done: oneshot::Sender<Result<(), Error>>,
 }
 
-/// One pinned loopback origin, identity and free room. The listener survives
+/// One pinned loopback origin, identity and set of free rooms. The listener survives
 /// transport reconnects. An interrupted send is never automatically repeated.
 pub struct LiveRoom {
+    names: Vec<String>,
     events: mpsc::Receiver<LiveEvent>,
     commands: mpsc::Sender<Outbound>,
     task: tokio::task::JoinHandle<()>,
@@ -74,12 +85,14 @@ struct Profile<W: WalletInterface> {
     addr: SocketAddr,
     pin: String,
     identity: String,
-    name: String,
+    names: Vec<String>,
+    transport: LiveTransport,
     wallet: Arc<W>,
 }
 
 struct Session<W: WalletInterface> {
     socket: Arc<socket::Socket>,
+    early: Vec<LiveEvent>,
     peer: Peer<Arc<W>>,
     messages: mpsc::Receiver<(String, Vec<u8>)>,
     pin: String,
@@ -107,11 +120,12 @@ impl<W: WalletInterface + 'static> Session<W> {
     }
 
     async fn open(p: &Profile<W>) -> Result<Self, Error> {
-        let socket = socket::connect(p.addr, p.pin.clone()).await?;
+        let socket = socket::connect(p.addr, p.pin.clone(), &p.transport).await?;
         let peer = Peer::new(p.wallet.clone(), socket.clone());
         let messages = peer.on_general_message().ok_or_else(closed)?;
         let mut session = Self {
             socket,
+            early: Vec::new(),
             peer,
             messages,
             pin: p.pin.clone(),
@@ -131,11 +145,25 @@ impl<W: WalletInterface + 'static> Session<W> {
         if event != "authenticationSuccess" || data["status"] != "success" {
             return Err(closed());
         }
-        let room = format!("{}-{}", p.identity, p.name);
-        session.emit("joinRoom", json!(room)).await?;
-        let (event, data) = session.event().await?;
-        if event != "joinedRoom" || data["roomId"] != room {
-            return Err(closed());
+        let prefix = format!("sendMessage-{}-", p.identity);
+        for (index, name) in p.names.iter().enumerate() {
+            let room = format!("{}-{}", p.identity, name);
+            session.emit("joinRoom", json!(room)).await?;
+            loop {
+                let (event, data) = session.event().await?;
+                if event == "joinedRoom" && data["roomId"] == room {
+                    break;
+                }
+                // An earlier room can already deliver while the next join is pending.
+                let earlier = event
+                    .strip_prefix(&prefix)
+                    .filter(|room| p.names[..index].iter().any(|n| n == room))
+                    .ok_or_else(closed)?;
+                if session.early.len() >= 31 {
+                    return Err(closed());
+                }
+                session.early.push(Self::receive(p, earlier, data).await?);
+            }
         }
         Ok(session)
     }
@@ -158,7 +186,7 @@ impl<W: WalletInterface + 'static> Session<W> {
             .await
             .map_err(failure)?;
         let body = json!({"encryptedMessage":STANDARD.encode(encrypted.ciphertext)}).to_string();
-        let room = format!("{}-{}", send.recipient, p.name);
+        let room = format!("{}-{}", send.recipient, send.name);
         let envelope = json!({
             "roomId": room,
             "message": {"recipient": send.recipient, "messageId": send.id, "body": body}
@@ -167,7 +195,7 @@ impl<W: WalletInterface + 'static> Session<W> {
         Ok(format!("sendMessageAck-{room}"))
     }
 
-    async fn receive(p: &Profile<W>, data: Value) -> Result<LiveEvent, Error> {
+    async fn receive(p: &Profile<W>, message_box: &str, data: Value) -> Result<LiveEvent, Error> {
         let sender = data["sender"].as_str().ok_or_else(closed)?;
         let id = data["messageId"].as_str().ok_or_else(closed)?;
         exact(id, 256)?;
@@ -192,6 +220,7 @@ impl<W: WalletInterface + 'static> Session<W> {
             .await
             .map_err(failure)?;
         Ok(LiveEvent::Message {
+            message_box: message_box.into(),
             sender: sender.to_owned(),
             message_id: id.to_owned(),
             body: String::from_utf8(decrypted.plaintext).map_err(failure)?,
@@ -207,11 +236,31 @@ impl LiveRoom {
         name: &str,
         wallet: Arc<W>,
     ) -> Result<Self, Error> {
+        Self::join_many(addr, server_key, &[name], LiveTransport::Direct, wallet).await
+    }
+
+    /// Join a fixed set of inboxes on one connection. Joined covers all rooms.
+    pub async fn join_many<W: WalletInterface + 'static>(
+        addr: SocketAddr,
+        server_key: &str,
+        rooms: &[&str],
+        transport: LiveTransport,
+        wallet: Arc<W>,
+    ) -> Result<Self, Error> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(invalid("live preview requires loopback"));
         }
         key(server_key)?;
-        exact(name, 128)?;
+        if rooms.is_empty() || rooms.len() > 128 {
+            return Err(invalid("expected 1..=128 rooms"));
+        }
+        let mut names = Vec::new();
+        for &name in rooms {
+            exact(name, 128)?;
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned())
+            }
+        }
         let identity = wallet
             .get_public_key(
                 GetPublicKeyArgs {
@@ -234,7 +283,8 @@ impl LiveRoom {
             addr,
             pin: server_key.to_ascii_lowercase(),
             identity,
-            name: name.into(),
+            names: names.clone(),
+            transport,
             wallet,
         };
         let mut session = tokio::time::timeout(WAIT, Session::open(&p))
@@ -244,10 +294,15 @@ impl LiveRoom {
         let (commands, mut rx) = mpsc::channel::<Outbound>(1);
 
         let task = tokio::spawn(async move {
-            let inbox = format!("sendMessage-{}-{}", p.identity, p.name);
+            let prefix = format!("sendMessage-{}-", p.identity);
             loop {
                 if tx.try_send(LiveEvent::Joined).is_err() {
                     return;
+                }
+                for message in session.early.drain(..) {
+                    if tx.try_send(message).is_err() {
+                        return;
+                    }
                 }
                 let socket = session.socket.clone();
                 let mut pending: Option<(String, Outbound)> = None;
@@ -267,8 +322,8 @@ impl LiveRoom {
                         }
                         result = session.event() => {
                             let Ok((name, data)) = result else { break };
-                            if name == inbox {
-                                let decrypted = Session::receive(&p, data);
+                            if let Some(room) = name.strip_prefix(&prefix).filter(|room|p.names.iter().any(|n| n==room)) {
+                                let decrypted = Session::receive(&p, room, data);
                                 let Ok(Ok(message)) = tokio::time::timeout(WAIT, decrypted).await else {
                                     return;
                                 };
@@ -309,6 +364,7 @@ impl LiveRoom {
         });
 
         Ok(Self {
+            names,
             events,
             commands,
             task,
@@ -320,9 +376,23 @@ impl LiveRoom {
         self.events.recv().await.ok_or_else(closed)
     }
 
-    /// Wait for this message's server acknowledgement. A lost acknowledgement
+    /// Send in the first subscribed room and wait for the server acknowledgement. A lost acknowledgement
     /// is ambiguous. Reconcile before repeating any write.
     pub async fn send(&mut self, recipient: &str, id: &str, body: &str) -> Result<(), Error> {
+        self.send_to(&self.names[0], recipient, id, body).await
+    }
+
+    /// Send to a recipient in one of the subscribed boxes.
+    pub async fn send_to(
+        &self,
+        name: &str,
+        recipient: &str,
+        id: &str,
+        body: &str,
+    ) -> Result<(), Error> {
+        if !self.names.iter().any(|v| v == name) {
+            return Err(invalid("box is not subscribed"));
+        }
         key(recipient)?;
         exact(id, 256)?;
         if body.len() > 64 * 1024 {
@@ -331,6 +401,7 @@ impl LiveRoom {
         let (done, answer) = oneshot::channel();
         self.commands
             .try_send(Outbound {
+                name: name.into(),
                 recipient: recipient.to_ascii_lowercase(),
                 id: id.into(),
                 body: body.into(),
