@@ -38,11 +38,23 @@ Methods: `send`, `list`, `acknowledge`, `register_device`, `devices`,
 All map to the exact pinned HTTP routes; no resource-path API is invented.
 A send takes an explicit message ID, recipient and serialized body. The pinned
 server stores `body` as a JSON envelope containing `message` (and possibly
-`payment`). Listing returns that stored string unchanged. This layer neither
-automatically encrypts/decrypts nor processes received payments, auto-acks, or
-walks pages. Callers must not mistake it for full high-level TS MessageBoxClient
+`payment`). Listing returns that stored string unchanged. Applications own
+encryption, pagination and acknowledgement. Callers must not mistake it for full high-level TS MessageBoxClient
 behavior. Batch send, realtime, FCM delivery, PayMessage and MOSAIC drivers are
 outside this candidate. Device API calls only manage registrations.
+
+## Single-recipient fees
+
+Use the single-recipient quote for the chosen box. A positive recipient fee
+with zero operator fee can be planned with `RecipientPaymentPlan::new` and an
+explicit fee cap. The application supplies Atomic BEEF to `plan.bind(tx)`,
+which checks the amount and P2PKH script at index zero. Submit that envelope
+with `send_with_recipient_payment`. The SDK transport continues to handle
+authentication.
+
+After listing, pass the recipient remittance to the application's wallet via
+`StoredMessage::accept_recipient_payment`, then acknowledge explicitly on
+wallet acceptance. See the [offline comparison](interop/README.md#offline-single-recipient-payment).
 
 ## Authentication limits
 
