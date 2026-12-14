@@ -2,14 +2,14 @@
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
 import {
-  LockingScript, P2PKH, PrivateKey, ProtoWallet, PublicKey, Transaction, UnlockingScript,
-  type CreateActionOutput,
+  P2PKH, PrivateKey, ProtoWallet, PublicKey, Transaction,
 } from '@bsv/sdk'
 import { MessageBoxClient } from '@reference/messagebox-client'
 import { KnexPaymentReplayStore } from '@reference/payment-replay'
 import { postAuth } from '@reference/routes'
 import { bindMessageBoxRuntime } from '@reference/runtime'
 import { createInteropDatabase } from './test_database'
+import { syntheticAction } from './synthetic_payment'
 
 const upstream = '0eb7779e792bfe724a8ec5c7076c59704eccc414'
 const origin = 'http://127.0.0.1:5002'
@@ -24,20 +24,6 @@ const recipientKey = new PrivateKey(33)
 const sender = senderKey.toPublicKey().toString()
 const recipient = recipientKey.toPublicKey().toString()
 const operator = operatorKey.toPublicKey().toString()
-
-function syntheticAction(outputs: readonly CreateActionOutput[]) {
-  const origin = new Transaction(1, [], [{ satoshis: 1000, lockingScript: LockingScript.fromHex('51') }])
-  const tx = new Transaction(1, [{
-    sourceTransaction: origin,
-    sourceOutputIndex: 0,
-    unlockingScript: UnlockingScript.fromHex(''),
-    sequence: 0xffffffff,
-  }], outputs.map(output => ({
-    satoshis: output.satoshis,
-    lockingScript: LockingScript.fromHex(output.lockingScript!),
-  })))
-  return { txid: tx.id('hex'), tx: tx.toAtomicBEEF() }
-}
 
 async function dispatch(method: string, path: string, identityKey: string, fields: unknown) {
   const route = postAuth.find(route => route.type === method.toLowerCase() && route.path === path)
