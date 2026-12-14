@@ -41,75 +41,12 @@ impl RecipientPaymentPlan {
                 "expected a positive recipient-only fee within the payment limit",
             ));
         }
-        key(recipient)?;
-        let payee =
-            PublicKey::from_string(recipient).map_err(|_| invalid("invalid recipient key"))?;
-        let recipient = payee.to_der_hex();
-        let payment = Payment {
-            derivation_prefix: random_bytes(32),
-            derivation_suffix: random_bytes(32),
-            sender_identity_key: PublicKey::from_string(ANYONE)
-                .map_err(|_| invalid("invalid anyone identity"))?,
-        };
-        let encoded = serde_json::to_value(&payment)?;
-        let prefix = encoded["derivationPrefix"]
-            .as_str()
-            .ok_or_else(|| invalid("invalid derivation prefix"))?;
-        let suffix = encoded["derivationSuffix"]
-            .as_str()
-            .ok_or_else(|| invalid("invalid derivation suffix"))?;
-        let derived = ProtoWallet::anyone()
-            .get_public_key(
-                GetPublicKeyArgs {
-                    identity_key: false,
-                    protocol_id: Some(Protocol {
-                        security_level: 2,
-                        protocol: "3241645161d8".into(),
-                    }),
-                    key_id: Some(format!("{prefix} {suffix}")),
-                    counterparty: Some(Counterparty {
-                        counterparty_type: CounterpartyType::Other,
-                        public_key: Some(payee),
-                    }),
-                    privileged: false,
-                    privileged_reason: None,
-                    for_self: None,
-                    seek_permission: None,
-                },
-                None,
-            )
-            .await
-            .map_err(|error| Error::Wallet(error.to_string()))?
-            .public_key;
-        let hash = derived
-            .to_hash()
-            .try_into()
-            .map_err(|_| invalid("invalid payment key hash"))?;
-        let script = P2PKH::from_public_key_hash(hash)
-            .lock()
-            .map_err(|_| invalid("invalid payment locking script"))?;
-        let output = CreateActionOutput {
-            locking_script: Some(script.to_binary()),
-            satoshis: quote.recipient_fee as u64,
-            output_description: "Recipient message fee".into(),
-            custom_instructions: Some(
-                json!({
-                    "derivationPrefix": prefix,
-                    "derivationSuffix": suffix,
-                    "recipientIdentityKey": recipient
-                })
-                .to_string(),
-            ),
-            basket: None,
-            tags: None,
-        };
+        let (recipient, output, remittance) =
+            planned_recipient_output(recipient, quote.recipient_fee as u64, 0).await?;
         Ok(Self {
             recipient,
             output,
-            remittance: InternalizeOutput::WalletPayment {
-                output_index: 0,
-                payment,
-            },
+            remittance,
         })
     }
 
@@ -123,24 +60,14 @@ impl RecipientPaymentPlan {
     }
 
     pub fn action_options(&self) -> CreateActionOptions {
-        CreateActionOptions {
-            randomize_outputs: Some(false).into(),
-            accept_delayed_broadcast: Some(false).into(),
-            ..Default::default()
-        }
+        recipient_action_options()
     }
 
     /// Bind application-supplied Atomic BEEF to the planned amount and script.
     /// Additional change outputs are compatible.
     pub fn bind(self, tx: Vec<u8>) -> Result<RecipientPayment, Error> {
         let beef = atomic_beef(&tx)?;
-        let actual = subject_output(&beef, 0)
-            .ok_or_else(|| invalid("Atomic BEEF omitted the planned recipient output"))?;
-        if actual.satoshis != Some(self.output.satoshis)
-            || Some(actual.locking_script.to_binary()) != self.output.locking_script
-        {
-            return Err(invalid("Atomic BEEF changed the planned recipient output"));
-        }
+        check_planned_output(&beef, 0, &self.output)?;
         Ok(RecipientPayment {
             tx,
             outputs: [self.remittance],
@@ -148,6 +75,105 @@ impl RecipientPaymentPlan {
             recipient: self.recipient,
         })
     }
+}
+
+pub(crate) async fn planned_recipient_output(
+    recipient: &str,
+    satoshis: u64,
+    output_index: u32,
+) -> Result<(String, CreateActionOutput, InternalizeOutput), Error> {
+    key(recipient)?;
+    let payee = PublicKey::from_string(recipient).map_err(|_| invalid("invalid recipient key"))?;
+    let recipient = payee.to_der_hex();
+    let payment = Payment {
+        derivation_prefix: random_bytes(32),
+        derivation_suffix: random_bytes(32),
+        sender_identity_key: PublicKey::from_string(ANYONE)
+            .map_err(|_| invalid("invalid anyone identity"))?,
+    };
+    let encoded = serde_json::to_value(&payment)?;
+    let prefix = encoded["derivationPrefix"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid derivation prefix"))?;
+    let suffix = encoded["derivationSuffix"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid derivation suffix"))?;
+    let derived = ProtoWallet::anyone()
+        .get_public_key(
+            GetPublicKeyArgs {
+                identity_key: false,
+                protocol_id: Some(Protocol {
+                    security_level: 2,
+                    protocol: "3241645161d8".into(),
+                }),
+                key_id: Some(format!("{prefix} {suffix}")),
+                counterparty: Some(Counterparty {
+                    counterparty_type: CounterpartyType::Other,
+                    public_key: Some(payee),
+                }),
+                privileged: false,
+                privileged_reason: None,
+                for_self: None,
+                seek_permission: None,
+            },
+            None,
+        )
+        .await
+        .map_err(|error| Error::Wallet(error.to_string()))?
+        .public_key;
+    let hash = derived
+        .to_hash()
+        .try_into()
+        .map_err(|_| invalid("invalid payment key hash"))?;
+    let script = P2PKH::from_public_key_hash(hash)
+        .lock()
+        .map_err(|_| invalid("invalid payment locking script"))?;
+    let output = CreateActionOutput {
+        locking_script: Some(script.to_binary()),
+        satoshis,
+        output_description: "Recipient message fee".into(),
+        custom_instructions: Some(
+            json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": suffix,
+                "recipientIdentityKey": recipient
+            })
+            .to_string(),
+        ),
+        basket: None,
+        tags: None,
+    };
+    Ok((
+        recipient,
+        output,
+        InternalizeOutput::WalletPayment {
+            output_index,
+            payment,
+        },
+    ))
+}
+
+pub(crate) fn recipient_action_options() -> CreateActionOptions {
+    CreateActionOptions {
+        randomize_outputs: Some(false).into(),
+        accept_delayed_broadcast: Some(false).into(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn check_planned_output(
+    beef: &Beef,
+    index: usize,
+    expected: &CreateActionOutput,
+) -> Result<(), Error> {
+    let actual = subject_output(beef, index)
+        .ok_or_else(|| invalid("Atomic BEEF omitted the planned recipient output"))?;
+    if actual.satoshis != Some(expected.satoshis)
+        || Some(actual.locking_script.to_binary()) != expected.locking_script
+    {
+        return Err(invalid("Atomic BEEF changed the planned recipient output"));
+    }
+    Ok(())
 }
 
 /// TS payment envelope for one recipient fee, bound to the intended payee.
@@ -228,7 +254,7 @@ impl StoredMessage {
     }
 }
 
-fn atomic_beef(bytes: &[u8]) -> Result<Beef, Error> {
+pub(crate) fn atomic_beef(bytes: &[u8]) -> Result<Beef, Error> {
     if bytes.is_empty() || bytes.len() > MAX_ATOMIC_BEEF_BYTES {
         return Err(invalid("Atomic BEEF size is out of bounds"));
     }

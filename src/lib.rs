@@ -1,9 +1,11 @@
 //! Typed MessageBox wire client. See README for authentication interoperability limits.
 //! Applications own encryption, wallet actions, acknowledgement and retries.
+mod recipient_batch;
 mod recipient_payment;
 pub mod transport;
 pub mod types;
 pub use bsv;
+pub use recipient_batch::{BatchRecipient, RecipientBatch, RecipientBatchPlan};
 pub use recipient_payment::{RecipientPayment, RecipientPaymentPlan};
 use serde::{de::DeserializeOwned, Serialize};
 use transport::{Request, Transport};

@@ -9,6 +9,7 @@ description = "Typed MessageBox HTTP client"
 
 [dependencies]
 async-trait = "0.1"
+base64 = "=0.22.1"
 bsv-sdk = { git = "https://github.com/bsv-blockchain/rs-sdk", rev = "99d2313f2ede48a465aa8be1907d26d098aac8fd", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

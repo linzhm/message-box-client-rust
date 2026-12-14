@@ -119,3 +119,30 @@ ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_RECIPIEN
 
 The Rust server's companion test consumes the versioned TS case. The two Rust
 implementations have no dependency on each other.
+
+## Offline recipient-fee batch
+
+At [TS 0eb7779e](https://github.com/bsv-blockchain/ts-stack/tree/0eb7779e792bfe724a8ec5c7076c59704eccc414/packages/messaging/message-box-client),
+two recipients quoted 19 and 23 sats with zero operator fee. The normal TS
+batch method emitted outputs 0 and 1. It used an explicit shared body option
+for the public dummy ciphertext. The Rust prepare/bind/send path accepts
+caller-prepared ciphertext and enforces the 42-sat total cap. It changes no
+default for encryption or for single sends. The client reports success only
+after every submitted recipient and message ID appears in the response.
+
+Use the same public pin and setup described for the offline single-recipient
+comparison. Run the following from the client checkout with `fixture` and
+`capture` set to new absolute paths.
+
+```sh
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_PAID_BATCH_OUTPUT="$fixture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/recipient_batch_driver.ts
+MESSAGEBOX_PAID_BATCH_FIXTURE="$fixture" MESSAGEBOX_PAID_BATCH_OUTPUT="$capture" cargo test --locked --offline --test recipient_batch recipient_batch_matches_pinned_ts -- --ignored --exact
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_PAID_BATCH_INPUT="$capture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/recipient_batch_driver.ts
+```
+
+The companion Rust server test consumes the checked-in TS fixture and can
+also use the generated Rust capture. Each client wire is exercised against
+both post-auth route handlers. Both receivers see only their own payment.
+The comparison uses unsigned BEEF, synthetic wallet verdicts and no listener.
+Mixed or blocked batch planning, an aggregate operator output and BRC-105
+are separate follow-ups.
