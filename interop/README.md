@@ -349,3 +349,35 @@ constructs AuthFetch without a certificate request. Its POST methods use JSON,
 even when the message contains encrypted data. Explicit certificate exchanges
 and general-purpose raw bodies belong to the lower SDK and middleware.
 The Rust adapter does not grant certificate disclosure.
+
+### Request pricing and restart evidence
+
+The pinned [route registry](https://github.com/bsv-blockchain/ts-stack/blob/0eb7779e792bfe724a8ec5c7076c59704eccc414/infra/message-box-server/src/routes/index.ts)
+places health endpoints before the payment mount. The [price function](https://github.com/bsv-blockchain/ts-stack/blob/0eb7779e792bfe724a8ec5c7076c59704eccc414/infra/message-box-server/src/config/pricing.ts#L74)
+returns zero on all nine authenticated routes by default. With only
+`MESSAGE_BOX_MONETIZATION_ENABLED=true`, each route charges without an override.
+The earlier 55-sat mixed send used an explicit override. Body fees remain separate.
+
+| HTTP or ledger case | Evidence at 0eb7779e |
+| --- | --- |
+| GET /health, /healthz, /ready | Outside payment middleware by registration |
+| POST /sendMessage | Both directions, 61 sat for one recipient and one byte, including 1 sat storage |
+| POST /listMessages | Both directions, 55 sat for limit 1 |
+| POST /acknowledgeMessage, /registerDevice, /permissions/set | Both directions, 50 sat each |
+| GET /devices, /permissions/get, /permissions/list, /permissions/quote | Both directions, 50 sat each. The quote separately reports 19 sat recipient fee |
+| Rust restart | Same SQLite file, fresh authenticated session, original acknowledgement payment rejected with 409 |
+| Body payment intent store | Reopen preserves prepared, wallet accepted and completed. A new attempt cannot take over an unresolved intent |
+| BRC-105 settlement | Open. A replay claim cannot reconstruct a lost receipt or resolve a wallet effect before the claim. Client submission state is in memory |
+
+Both directions use synthetic wallets, the pinned TS AuthFetch against Rust
+and the typed Rust Client against TS middleware and route handlers. Each
+direction checked nine signed receipts and nine submissions. The TS fixture
+uses in-memory SQLite. Only the Rust process was restarted. No funded wallet,
+chain, Testnet or production deployment was exercised.
+
+Rebuild both fixtures as above. Run this mode without pricing variables
+so the harness can check the disabled baseline before enabling pricing.
+
+```sh
+env -i PATH="$PATH" ENABLE_FIREBASE=false MESSAGEBOX_ALL_ROUTES=1 MESSAGEBOX_BRC105_HTTP_FIXTURE="$server_fixture" MESSAGEBOX_BRC105_PAID_CLIENT="$paid_test" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/brc105_loopback.ts
+```

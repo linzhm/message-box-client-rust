@@ -10,7 +10,7 @@ import { createAuthMiddleware } from '@reference/auth'
 import { createPaymentMiddleware } from '@reference/payment'
 import { calculateConfiguredRequestPrice } from '@reference/pricing'
 import { KnexPaymentReplayStore } from '@reference/payment-replay'
-import { postAuth } from '@reference/routes'
+import { postAuth, preAuth } from '@reference/routes'
 import { bindMessageBoxRuntime } from '@reference/runtime'
 import { createInteropDatabase } from './test_database'
 import { createInterface } from 'node:readline'
@@ -25,6 +25,8 @@ const operator = publicIdentity(3)
 const recipient = publicIdentity(4)
 const list = { messageBox: 'request-payment', limit: 1 }
 const paymentPrice = 55
+const allRoutes = process.env.MESSAGEBOX_ALL_ROUTES === '1'
+const routePrices = [61, 55, 50, 50, 50, 50, 50, 50, 50]
 const lostReceipt = process.env.MESSAGEBOX_LOST_RECEIPT === '1'
 type SentPayment = { payment?: string, contentType: string, body: RequestInit['body'] }
 
@@ -44,12 +46,25 @@ async function assertReplay(auth: AuthFetch, url: string, options: Record<string
 
 async function fixture(mode: 'header' | 'multipart', paidClient?: string, runtimePricing = false) {
   const directory = await mkdtemp(join(tmpdir(), 'messagebox-brc105-'))
+  try {
+    const replay = await runFixture(directory, mode, paidClient, runtimePricing)
+    if (allRoutes) {
+      assert(replay)
+      await runFixture(directory, mode, undefined, true, replay)
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+async function runFixture(directory: string, mode: 'header' | 'multipart', paidClient: string | undefined, runtimePricing: boolean, replay?: SentPayment) {
   const executable = process.env.MESSAGEBOX_BRC105_HTTP_FIXTURE
   assert(executable)
   const child = spawn(executable, [], {
     stdio: ['ignore', 'pipe', 'inherit'],
     env: {
       ...(lostReceipt ? { AUTH_TEST_DELAY_PAID_RECEIPT: '1' } : {}),
+      ...(allRoutes ? { AUTH_TEST_ROUTE_PRICES: '1' } : {}),
       AUTH_TEST_DB: join(directory, 'fixture.sqlite'),
       AUTH_TEST_REQUEST_PAYMENT: runtimePricing ? `runtime-${mode}` : mode,
     },
@@ -63,13 +78,20 @@ async function fixture(mode: 'header' | 'multipart', paidClient?: string, runtim
     ])
     assert(Number.isInteger(received) && received > 0)
     const origin = `http://127.0.0.1:${received}`
+    if (replay) {
+      const auth = new AuthFetch(new ProtoWallet(new PrivateKey(2)) as any)
+      await assertReplay(auth, origin + '/acknowledgeMessage', {
+        method: 'POST', expectedIdentityKey: operator, requireMutualAuth: true,
+      }, replay)
+      console.log('Restarted Rust process, same SQLite, original ack payment rejected with 409')
+      return
+    }
     if (paidClient) await exercisePaidClient(paidClient, origin, mode, !runtimePricing)
-    else await exercise(origin, mode, 'Rust', mode === 'multipart')
+    else return await exercise(origin, mode, 'Rust', mode === 'multipart')
   } finally {
     lines.close()
     child.kill()
     await completed
-    await rm(directory, { recursive: true, force: true })
   }
 }
 
@@ -91,7 +113,7 @@ async function exercise(origin: string, mode: 'header' | 'multipart', runtime: '
     assert.equal(args.options?.randomizeOutputs, false)
     assert(args.outputs)
     assert.equal(args.outputs.length, 1)
-    assert.equal(args.outputs[0].satoshis, paymentPrice)
+    assert.equal(args.outputs[0].satoshis, allRoutes ? routePrices[preparationCount - 1] : paymentPrice)
     prepared = syntheticAction(args.outputs)
     return prepared
   }
@@ -115,6 +137,41 @@ async function exercise(origin: string, mode: 'header' | 'multipart', runtime: '
     headers: { 'content-type': 'application/json' },
     paymentRetryAttempts: lostReceipt ? 3 : 1,
     paymentTransport: mode === 'multipart' ? { maxPaymentHeaderBytes: 64 } : {},
+  }
+  if (allRoutes) {
+    const owner = publicIdentity(2)
+    const cases: [string, object?][] = [
+      ['/sendMessage', { message: { recipient: owner, messageBox: 'prices', messageId: 'price-one', body: 'x' } }],
+      ['/listMessages', { messageBox: 'prices', limit: 1 }],
+      ['/acknowledgeMessage', { messageIds: ['price-one'] }],
+      ['/registerDevice', { fcmToken: 'synthetic-pricing-device', deviceId: 'pricing', platform: 'web' }],
+      ['/devices'],
+      ['/permissions/set', { messageBox: 'prices', recipientFee: 19 }],
+      ['/permissions/get?messageBox=prices'],
+      ['/permissions/list'],
+      [`/permissions/quote?recipient=${owner}&messageBox=prices`],
+    ]
+    assert.deepEqual(cases.map(([path]) => path.split('?')[0]).sort(), postAuth.map(route => route.path).sort())
+    let replay: SentPayment | undefined
+    for (const [i, [path, fields]] of cases.entries()) {
+      const config = fields ? { ...options, body: JSON.stringify(fields) }
+        : { method: 'GET', expectedIdentityKey: operator, requireMutualAuth: true }
+      const reply = await auth.fetch(origin + path, config)
+      assert.equal(reply.status, 200, path)
+      assert.equal(reply.headers.get('x-bsv-payment-satoshis-paid'), String(routePrices[i]))
+      const result = await reply.json()
+      if (i === 1) assert.equal(result.messages[0].messageId, 'price-one')
+      if (i === 2) replay = sentPayment
+      if (i === 4) assert(result.devices.some((d: any) => d.deviceId === 'pricing'))
+      if (i === 6) assert.equal(result.permission.recipientFee, 19)
+      if (i === 7) assert(result.permissions.some((p: any) => p.messageBox === 'prices' && p.recipientFee === 19))
+      if (i === 8) assert.equal(result.quote.recipientFee, 19)
+      console.log('TS → Rust', path.split('?')[0], routePrices[i])
+    }
+    assert.equal(preparationCount, 9)
+    assert.equal(syntheticSubmitCount, 9)
+    assert(replay?.payment)
+    return replay
   }
   const listUrl = origin + '/listMessages'
   const inquiry = await auth.fetch(listUrl, { ...options, body: JSON.stringify(list), allowPayments: false })
@@ -253,6 +310,7 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
         return Beef.fromBinaryStrict(bytes).atomicTxid !== undefined
       },
     })
+    let received = 0
     wallet.internalizeAction = async args => {
       assert.equal(args.description, 'Payment for request')
       assert.equal(args.outputs.length, 1)
@@ -268,7 +326,7 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
       })
       const beef = Beef.fromBinaryStrict(args.tx)
       const actual = beef.findTxid(beef.atomicTxid!)!.tx!.outputs[0]
-      assert.equal(actual.satoshis, 55)
+      assert.equal(actual.satoshis, allRoutes ? routePrices[received++] : 55)
       assert.equal(actual.lockingScript.toHex(), new P2PKH().lock(PublicKey.fromString(child.publicKey).toAddress()).toHex())
       return { accepted: true, isMerge: false }
     }
@@ -300,7 +358,7 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
     let prefix: string | undefined
     let firstPayment: string | undefined
     let attempts = 0
-    if (automatic && !lostReceipt) app.use((req, res, next) => {
+    if (automatic && !lostReceipt && !allRoutes) app.use((req, res, next) => {
       res.set('x-bsv-payment-known-txids', ['AB'.repeat(32), 'ignored', 'ab'.repeat(32)].join(','))
       if (mode === 'header' && req.path === '/listMessages') {
         const payment = req.get('x-bsv-payment')
@@ -338,7 +396,7 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
     })
     app.use(createPaymentMiddleware({
       wallet: wallet as any, replayStore, enableMultipart: mode === 'multipart',
-      calculateRequestPrice: request => request.path === '/sendMessage'
+      calculateRequestPrice: request => allRoutes || request.path === '/sendMessage'
         || request.path === '/listMessages' && request.body?.messageBox === list.messageBox
         ? calculateConfiguredRequestPrice(request) : 0,
     }))
@@ -352,6 +410,16 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
       const address = listener.address()
       assert(address && typeof address !== 'string')
       const origin = `http://127.0.0.1:${address.port}`
+      if (allRoutes) {
+        const child = spawn(rustClient, ['--ignored', '--exact', 'enabled_default_prices_cover_all_post_auth_routes', '--nocapture'], {
+          stdio: 'inherit', env: { MESSAGEBOX_PAID_HTTP_ORIGIN: origin, MESSAGEBOX_ALL_ROUTES: '1' },
+        })
+        const [code] = await once(child, 'exit')
+        assert.equal(code, 0)
+        assert.equal(received, 9)
+        assert.equal((await db('payment_replays').select('transaction_id')).length, 9)
+        return
+      }
       if (automatic) {
         if (lostReceipt) {
           await exercisePaidClient(rustClient, origin, mode, false)
@@ -414,6 +482,20 @@ async function exercisePaidClient(executable: string, origin: string, mode: 'hea
 
 async function main() {
   const paidClient = process.env.MESSAGEBOX_BRC105_PAID_CLIENT
+  if (allRoutes) {
+    assert(paidClient)
+    assert.equal(process.env.MESSAGE_BOX_ROUTE_PRICES_JSON, undefined)
+    assert.equal(process.env.MESSAGE_BOX_MONETIZATION_ENABLED, undefined)
+    assert.deepEqual(preAuth.map(route => route.path).sort(), ['/health', '/healthz', '/ready'])
+    for (const route of postAuth) {
+      assert.equal(calculateConfiguredRequestPrice({ path: route.path } as express.Request), 0)
+    }
+    console.log('Default disabled: all nine TS request prices are zero')
+    process.env.MESSAGE_BOX_MONETIZATION_ENABLED = 'true'
+    await fixture('header', undefined, true)
+    await tsFixture(paidClient, 'header', true)
+    return
+  }
   if (lostReceipt) {
     assert(paidClient)
     await tsFixture(paidClient, 'header', true)

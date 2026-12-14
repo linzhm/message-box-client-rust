@@ -84,7 +84,14 @@ impl WalletWire for SyntheticWallet {
                     assert_eq!(encoded["randomizeOutputs"], false);
                     let outputs = args.outputs.unwrap();
                     assert_eq!(outputs.len(), 1);
-                    assert_eq!(outputs[0].satoshis, 55);
+                    if std::env::var_os("MESSAGEBOX_ALL_ROUTES").is_some() {
+                        assert_eq!(
+                            outputs[0].satoshis,
+                            [61, 55, 50, 50, 50, 50, 50, 50, 50][calls.prepared.len()]
+                        );
+                    } else {
+                        assert_eq!(outputs[0].satoshis, 55);
+                    }
                     let tx = synthetic_atomic_beef(&outputs);
                     let txid = Beef::from_binary(&mut tx.as_slice())
                         .unwrap()
@@ -330,4 +337,148 @@ async fn ordinary_client_negotiates_once_and_checks_the_signed_receipt() {
             .any(|item| item.message_id == row.message_id));
         assert_eq!(recipient_calls.lock().unwrap().accepted, 1);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the local TypeScript priced route fixture"]
+async fn enabled_default_prices_cover_all_post_auth_routes() {
+    use message_box_client::{
+        ListPermissionsRequest, Pagination, Platform, RegisterDeviceRequest, SetPermissionRequest,
+    };
+    let origin = std::env::var("MESSAGEBOX_PAID_HTTP_ORIGIN").unwrap();
+    assert_eq!(
+        url::Url::parse(&origin).unwrap().host_str(),
+        Some("127.0.0.1")
+    );
+    let operator = scalar(3).to_public_key().to_der_hex();
+    let owner = scalar(2).to_public_key().to_der_hex();
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let wallet = wallet(2, calls.clone());
+    for (method, path, price) in [
+        ("POST", "/sendMessage", 61),
+        ("POST", "/listMessages", 55),
+        ("POST", "/acknowledgeMessage", 50),
+        ("POST", "/registerDevice", 50),
+        ("GET", "/devices", 50),
+        ("POST", "/permissions/set", 50),
+        ("GET", "/permissions/get", 50),
+        ("GET", "/permissions/list", 50),
+        ("GET", "/permissions/quote", 50),
+    ] {
+        let grant =
+            RequestChargeAuthorization::new(method, path, price, PaymentTransport::Header).unwrap();
+        let auth = PaidAuthFetch::new(&origin, &operator, wallet.clone())
+            .unwrap()
+            .authorize_once(grant)
+            .unwrap();
+        let client = Client::new(&origin, auth).unwrap();
+        match path {
+            "/sendMessage" => {
+                client
+                    .send(&SendRequest {
+                        message: Message {
+                            recipient: owner.clone(),
+                            message_box: "prices".into(),
+                            message_id: "price-one".into(),
+                            body: "x".into(),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            "/listMessages" => {
+                let rows = client
+                    .list(&ListRequest {
+                        message_box: "prices".into(),
+                        limit: Some(1),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(rows.messages[0].message_id, "price-one");
+            }
+            "/acknowledgeMessage" => {
+                client
+                    .acknowledge(&AckRequest {
+                        message_ids: vec!["price-one".into()],
+                    })
+                    .await
+                    .unwrap();
+            }
+            "/registerDevice" => {
+                client
+                    .register_device(&RegisterDeviceRequest {
+                        fcm_token: "synthetic-pricing-device".into(),
+                        device_id: Some("pricing".into()),
+                        platform: Some(Platform::Web),
+                    })
+                    .await
+                    .unwrap();
+            }
+            "/devices" => {
+                assert!(client
+                    .devices(&Pagination::default())
+                    .await
+                    .unwrap()
+                    .devices
+                    .iter()
+                    .any(|d| d.device_id.as_deref() == Some("pricing")));
+            }
+            "/permissions/set" => {
+                client
+                    .set_permission(&SetPermissionRequest {
+                        message_box: "prices".into(),
+                        sender: None,
+                        recipient_fee: 19,
+                    })
+                    .await
+                    .unwrap();
+            }
+            "/permissions/get" => {
+                assert_eq!(
+                    client
+                        .permission("prices", None)
+                        .await
+                        .unwrap()
+                        .permission
+                        .unwrap()
+                        .recipient_fee,
+                    19
+                );
+            }
+            "/permissions/list" => {
+                assert!(client
+                    .permissions(&ListPermissionsRequest::default())
+                    .await
+                    .unwrap()
+                    .permissions
+                    .iter()
+                    .any(|p| p.message_box == "prices" && p.recipient_fee == 19));
+            }
+            "/permissions/quote" => {
+                assert_eq!(
+                    client
+                        .quote(&owner, "prices")
+                        .await
+                        .unwrap()
+                        .quote
+                        .recipient_fee,
+                    19
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            client
+                .request_payment_receipt()
+                .unwrap()
+                .unwrap()
+                .satoshis_paid,
+            price
+        );
+        println!("{method} {path} {price}");
+    }
+    let counts = calls.lock().unwrap();
+    assert_eq!(counts.prepared.len(), 9);
+    assert_eq!(counts.submitted, counts.prepared);
 }
