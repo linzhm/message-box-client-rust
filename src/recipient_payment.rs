@@ -16,10 +16,11 @@ use bsv::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::future::Future;
+use std::{collections::HashSet, future::Future};
 
 const ANYONE: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 const DESCRIPTION: &str = "MessageBox delivery payment";
+const MAX_LISTED_OUTPUTS: usize = 101;
 const MAX_ATOMIC_BEEF_BYTES: usize = 16 * 1024 * 1024;
 
 /// Derivation and output for one positive recipient fee at zero operator fee.
@@ -99,6 +100,7 @@ pub(crate) async fn planned_operator_output(
     wallet: &impl WalletInterface,
     operator: &str,
     satoshis: u64,
+    description: &str,
     originator: Option<&str>,
 ) -> Result<(CreateActionOutput, InternalizeOutput), Error> {
     let sender = wallet
@@ -124,7 +126,7 @@ pub(crate) async fn planned_operator_output(
         operator,
         satoshis,
         0,
-        "MessageBox server delivery fee (batch)",
+        description,
         originator,
     )
     .await?;
@@ -251,7 +253,7 @@ struct Envelope {
 #[derive(Deserialize)]
 struct ListedPayment {
     tx: Vec<u8>,
-    outputs: [InternalizeOutput; 1],
+    outputs: Vec<InternalizeOutput>,
     description: Option<String>,
 }
 
@@ -267,28 +269,33 @@ impl StoredMessage {
         let payment = envelope
             .payment
             .ok_or_else(|| Error::Protocol("listed message has no recipient payment".into()))?;
-        let [InternalizeOutput::WalletPayment {
-            output_index,
-            payment: remittance,
-        }] = &payment.outputs
-        else {
+        if !(1..=MAX_LISTED_OUTPUTS).contains(&payment.outputs.len()) {
             return Err(Error::Protocol(
-                "expected a recipient wallet-payment output".into(),
-            ));
-        };
-        if remittance.sender_identity_key.to_der_hex() != ANYONE
-            || !(1..=96).contains(&remittance.derivation_prefix.len())
-            || !(1..=96).contains(&remittance.derivation_suffix.len())
-        {
-            return Err(Error::Protocol(
-                "invalid recipient payment remittance".into(),
+                "listed recipient outputs are out of bounds".into(),
             ));
         }
         let beef = atomic_beef(&payment.tx)?;
-        if subject_output(&beef, *output_index as usize).is_none() {
-            return Err(Error::Protocol(
-                "Atomic BEEF omitted the recipient output".into(),
-            ));
+        let mut used = HashSet::with_capacity(payment.outputs.len());
+        for output in &payment.outputs {
+            let InternalizeOutput::WalletPayment {
+                output_index,
+                payment: remittance,
+            } = output
+            else {
+                return Err(Error::Protocol(
+                    "expected a recipient wallet-payment output".into(),
+                ));
+            };
+            if remittance.sender_identity_key.to_der_hex() != ANYONE
+                || !(1..=96).contains(&remittance.derivation_prefix.len())
+                || !(1..=96).contains(&remittance.derivation_suffix.len())
+                || !used.insert(*output_index)
+                || subject_output(&beef, *output_index as usize).is_none()
+            {
+                return Err(Error::Protocol(
+                    "invalid recipient payment remittance".into(),
+                ));
+            }
         }
         let description = payment
             .description
@@ -297,7 +304,7 @@ impl StoredMessage {
 
         let result = internalize(InternalizeActionArgs {
             tx: payment.tx,
-            outputs: Vec::from(payment.outputs),
+            outputs: payment.outputs,
             description,
             labels: None,
             seek_permission: BooleanDefaultTrue::none(),

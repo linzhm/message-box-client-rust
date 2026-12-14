@@ -177,3 +177,27 @@ Set `MESSAGEBOX_LEGACY_RECOVERY=1` with the generated Rust input to additionally
 inject one replay-write failure into the pinned TS route. The exact retry
 must reuse the wallet acceptance, with no partial delivery after the failure.
 The fixtures use synthetic identity, balance, BEEF and wallet results.
+
+## Legacy operator-fee single send
+
+`prepare_legacy_single_payment` takes one `SendRequest` and reads the single
+quote. It binds the configured origin, authenticated signer and fee cap
+before deriving the output plan. The caller checks the reported signer
+against its trust policy, supplies the Atomic BEEF and retains the bound
+request for an exact retry with `send_legacy_single_payment`.
+
+Run from the client checkout with the same pinned setup, and use
+`case_name=operator-only` or `case_name=combined`.
+
+```sh
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_SINGLE_CASE="$case_name" MESSAGEBOX_PAID_SINGLE_OUTPUT="$fixture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/operator_single_driver.ts
+MESSAGEBOX_PAID_SINGLE_FIXTURE="$fixture" MESSAGEBOX_PAID_SINGLE_OUTPUT="$capture" cargo test --locked --offline --test legacy_single legacy_single_matches_pinned_ts -- --ignored --exact
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_SINGLE_CASE="$case_name" MESSAGEBOX_SINGLE_RECOVERY=1 MESSAGEBOX_PAID_SINGLE_INPUT="$capture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/operator_single_driver.ts
+```
+
+The companion Rust server test accepts both source client requests. The
+`split` driver mode sends a raw TS handler case tagged for two recipient
+outputs and exercises Rust's list/accept/ack path using the resulting fixture.
+The canonical client plan emits one output per payee. These checks use
+unsigned BEEF, fabricated funds and synthetic acceptance in the post-auth
+handlers.

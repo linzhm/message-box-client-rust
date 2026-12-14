@@ -340,6 +340,7 @@ impl<T: Transport> Client<T> {
                 payer.wallet,
                 &signer,
                 charged_operator_fee,
+                "MessageBox server delivery fee (batch)",
                 payer.originator,
             )
             .await?;
