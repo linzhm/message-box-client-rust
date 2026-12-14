@@ -329,4 +329,23 @@ for URL-encoded list fields. Numeric pagination requires JSON. The harness
 checks this form profile in both directions over multipart, including the
 signed 55-sat receipt and 409 replay. Mixed sends retain JSON and a separate
 19-sat recipient payment. Generic binary and text payloads, explicit
-certificate exchange, timeout injection and funded settlement are untested.
+certificate exchange and funded settlement are untested.
+
+### Timeout after payment admission
+
+Rebuild the companion server fixture and the paid client test above.
+Prefix the same loopback command with `MESSAGEBOX_LOST_RECEIPT=1` to
+select only the two lost-receipt checks. Allow at least 40 seconds.
+Both exercise header payment on POST /listMessages. The TS host withholds
+a completed 200 carrying a signed 55-sat receipt until Rust times out.
+The Rust host delays the equivalent response past the TS AuthFetch deadline.
+Each sender submits once and repeats identical payment evidence. TS AuthFetch
+returns 409 with no receipt. Rust reports `RequestPaymentOutcomeUnknown`
+with the original transaction ID and no receipt. Reconcile that ID before
+considering any separate authorization. No payment-status endpoint is assumed.
+
+The [pinned typed client](https://github.com/bsv-blockchain/ts-stack/blob/0eb7779e792bfe724a8ec5c7076c59704eccc414/packages/messaging/message-box-client/src/MessageBoxClient.ts#L1105)
+constructs AuthFetch without a certificate request. Its POST methods use JSON,
+even when the message contains encrypted data. Explicit certificate exchanges
+and general-purpose raw bodies belong to the lower SDK and middleware.
+The Rust adapter does not grant certificate disclosure.

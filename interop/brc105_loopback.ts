@@ -25,6 +25,7 @@ const operator = publicIdentity(3)
 const recipient = publicIdentity(4)
 const list = { messageBox: 'request-payment', limit: 1 }
 const paymentPrice = 55
+const lostReceipt = process.env.MESSAGEBOX_LOST_RECEIPT === '1'
 type SentPayment = { payment?: string, contentType: string, body: RequestInit['body'] }
 
 async function assertReplay(auth: AuthFetch, url: string, options: Record<string, unknown>, wire: SentPayment) {
@@ -48,6 +49,7 @@ async function fixture(mode: 'header' | 'multipart', paidClient?: string, runtim
   const child = spawn(executable, [], {
     stdio: ['ignore', 'pipe', 'inherit'],
     env: {
+      ...(lostReceipt ? { AUTH_TEST_DELAY_PAID_RECEIPT: '1' } : {}),
       AUTH_TEST_DB: join(directory, 'fixture.sqlite'),
       AUTH_TEST_REQUEST_PAYMENT: runtimePricing ? `runtime-${mode}` : mode,
     },
@@ -94,6 +96,7 @@ async function exercise(origin: string, mode: 'header' | 'multipart', runtime: '
     return prepared
   }
 
+  const attempts: string[] = []
   let sentPayment: SentPayment | undefined
   const local: typeof fetch = async (url, init) => {
     assert.equal(new URL(String(url)).origin, origin)
@@ -101,6 +104,7 @@ async function exercise(origin: string, mode: 'header' | 'multipart', runtime: '
     const payment = headers.get('x-bsv-payment') ?? undefined
     const contentType = headers.get('content-type') ?? ''
     if (payment || contentType.startsWith('multipart/form-data;')) {
+      if (payment) attempts.push(payment)
       sentPayment = { payment, contentType, body: init?.body }
     }
     return fetch(url, { ...init, redirect: 'error' })
@@ -109,7 +113,7 @@ async function exercise(origin: string, mode: 'header' | 'multipart', runtime: '
   const options = {
     method: 'POST', expectedIdentityKey: operator, requireMutualAuth: true,
     headers: { 'content-type': 'application/json' },
-    paymentRetryAttempts: 1,
+    paymentRetryAttempts: lostReceipt ? 3 : 1,
     paymentTransport: mode === 'multipart' ? { maxPaymentHeaderBytes: 64 } : {},
   }
   const listUrl = origin + '/listMessages'
@@ -123,6 +127,17 @@ async function exercise(origin: string, mode: 'header' | 'multipart', runtime: '
     ...options, headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ messageBox: list.messageBox }).toString(),
   } : { ...options, body: JSON.stringify(list) })
+  if (lostReceipt) {
+    assert.equal(paid.status, 409)
+    assert.equal((await paid.json()).code, 'ERR_PAYMENT_REPLAYED')
+    assert.equal(paid.headers.has('x-bsv-payment-satoshis-paid'), false)
+    assert.equal(attempts.length, 2)
+    assert.equal(attempts[0], attempts[1])
+    assert.equal(preparationCount, 1)
+    assert.equal(syntheticSubmitCount, 1)
+    console.log('TS → Rust timeout after admission, one submission, identical replay returned 409')
+    return
+  }
   assert.equal(paid.status, 200)
   assert.equal(paid.headers.get('x-bsv-payment-satoshis-paid'), '55')
   assert.deepEqual((await paid.json()).messages, [])
@@ -259,6 +274,25 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
     }
 
     const app = express()
+    const paidStatuses: number[] = []
+    const payments: string[] = []
+    // Withhold the completed signed response below the authentication middleware.
+    if (lostReceipt) app.use((req, res, next) => {
+      const payment = req.get('x-bsv-payment')
+      if (payment) {
+        payments.push(payment)
+        const end = res.end.bind(res)
+        res.end = ((...args: Parameters<typeof end>) => {
+          paidStatuses.push(res.statusCode)
+          if (paidStatuses.length === 1) {
+            assert.equal(res.getHeader('x-bsv-payment-satoshis-paid'), '55')
+            return res
+          }
+          return end(...args)
+        }) as typeof res.end
+      }
+      next()
+    })
     if (mode === 'header') app.use(express.json())
     app.use(createAuthMiddleware({ wallet: wallet as any, captureRawBody: mode === 'multipart' }))
     // Optional SDK hints and a repeated signed challenge are test stimuli.
@@ -266,7 +300,7 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
     let prefix: string | undefined
     let firstPayment: string | undefined
     let attempts = 0
-    if (automatic) app.use((req, res, next) => {
+    if (automatic && !lostReceipt) app.use((req, res, next) => {
       res.set('x-bsv-payment-known-txids', ['AB'.repeat(32), 'ignored', 'ab'.repeat(32)].join(','))
       if (mode === 'header' && req.path === '/listMessages') {
         const payment = req.get('x-bsv-payment')
@@ -319,6 +353,15 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
       assert(address && typeof address !== 'string')
       const origin = `http://127.0.0.1:${address.port}`
       if (automatic) {
+        if (lostReceipt) {
+          await exercisePaidClient(rustClient, origin, mode, false)
+          assert.deepEqual(paidStatuses, [200, 409])
+          assert.equal(payments.length, 2)
+          assert.equal(payments[0], payments[1])
+          assert.equal((await db('payment_replays').select('transaction_id')).length, 1)
+          console.log('Rust → TS timeout after signed 200, identical replay returned 409, one claim')
+          return
+        }
         await exercisePaidClient(rustClient, origin, mode, true, true)
         if (mode === 'header') assert.equal(attempts, 5) // three attempts, explicit replay and a separate changed challenge
         return
@@ -357,6 +400,7 @@ async function exercisePaidClient(executable: string, origin: string, mode: 'hea
   const child = spawn(executable, ['--ignored', '--exact', 'ordinary_client_negotiates_once_and_checks_the_signed_receipt'], {
     stdio: 'inherit',
     env: {
+      ...(lostReceipt ? { MESSAGEBOX_LOST_RECEIPT: '1' } : {}),
       MESSAGEBOX_PAID_HTTP_ORIGIN: origin,
       ...(hint ? { MESSAGEBOX_HINT: '1' } : {}),
       MESSAGEBOX_PAID_HTTP_MODE: mode,
@@ -365,11 +409,17 @@ async function exercisePaidClient(executable: string, origin: string, mode: 'hea
   })
   const [code] = await once(child, 'exit')
   assert.equal(code, 0)
-  console.log(`Ordinary Rust Client: ${mode}, disabled/over-cap refusal, one authorized payment and receipt, 409 exact replay${mixed ? ', recipient-only body fee and ack' : ''}`)
+  if (!lostReceipt) console.log(`Ordinary Rust Client: ${mode}, disabled/over-cap refusal, one authorized payment and receipt, 409 exact replay${mixed ? ', recipient-only body fee and ack' : ''}`)
 }
 
 async function main() {
   const paidClient = process.env.MESSAGEBOX_BRC105_PAID_CLIENT
+  if (lostReceipt) {
+    assert(paidClient)
+    await tsFixture(paidClient, 'header', true)
+    await fixture('header')
+    return
+  }
   if (paidClient) {
     await fixture('multipart')
     await fixture('header', paidClient, true)

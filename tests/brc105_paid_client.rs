@@ -145,6 +145,24 @@ async fn ordinary_client_negotiates_once_and_checks_the_signed_receipt() {
         ..Default::default()
     };
 
+    if std::env::var_os("MESSAGEBOX_LOST_RECEIPT").is_some() {
+        let auth = PaidAuthFetch::new(&origin, &operator, wallet)
+            .unwrap()
+            .authorize_once(
+                RequestChargeAuthorization::new("POST", "/listMessages", 55, mode).unwrap(),
+            )
+            .unwrap();
+        let client = Client::new(&origin, auth).unwrap();
+        let Err(Error::RequestPaymentOutcomeUnknown { transaction_id }) = client.list(&list).await
+        else {
+            panic!("missing receipt must require reconciliation")
+        };
+        assert!(client.request_payment_receipt().unwrap().is_none());
+        let counts = calls.lock().unwrap();
+        assert_eq!(counts.prepared, [transaction_id]);
+        assert_eq!(counts.submitted, counts.prepared);
+        return;
+    }
     let auth = PaidAuthFetch::new(&origin, &operator, wallet.clone()).unwrap();
     let passive = Client::new(&origin, auth).unwrap();
     assert!(matches!(
