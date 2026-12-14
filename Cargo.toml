@@ -8,6 +8,11 @@ license-file = "LICENSE"
 description = "Typed, free-operation MessageBox HTTP client"
 
 [dependencies]
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-manual-roots-no-provider"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+base64 = { version = "0.22", optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+tokio-tungstenite = { version = "0.24", optional = true }
 async-trait = "0.1"
 bsv-sdk = { git = "https://github.com/bsv-blockchain/rs-sdk", rev = "99d2313f2ede48a465aa8be1907d26d098aac8fd", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -21,6 +26,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [features]
 default = []
+experimental-live = ["dep:reqwest", "dep:tokio-rustls", "bsv-sdk/network", "tokio/macros", "tokio/sync", "tokio/net", "dep:base64", "dep:futures-util", "dep:tokio-tungstenite"]
 experimental-auth = ["bsv-sdk/network"]
 
 [[example]]

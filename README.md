@@ -4,6 +4,8 @@ An independent typed Rust MessageBox **wire client candidate**, with passing rea
 TypeScript and Rust loopback lifecycle tests. It does not depend on Kernel or MOSAIC.
 This is local development, not a published or production-ready release.
 
+For opt-in encrypted loopback rooms and automatic rejoin, see the [native live profile](interop/LIVE_ROOM.md).
+
 ## Use
 
 The default crate provides `Client<T: Transport>`, typed requests/responses and
