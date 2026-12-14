@@ -21,6 +21,7 @@ paths = {
  "@reference/auth": ["packages/middleware/auth-express-middleware/mod.ts"],
  "@bsv/authsocket-client": ["packages/messaging/authsocket-client/mod.ts"],
  "@reference/messagebox-client": ["packages/messaging/message-box-client/src/MessageBoxClient.ts"],
+ "@reference/payment-intents": ["infra/message-box-server/src/migrations/2026-09-21-001-message-payment-intents.ts"],
  "@reference/payment-replay": ["infra/message-box-server/src/security/KnexPaymentReplayStore.ts"],
  "@reference/runtime": ["infra/message-box-server/src/runtimeDeps.ts"],
  "@reference/routes": ["infra/message-box-server/src/routes/index.ts"],

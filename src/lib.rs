@@ -2,12 +2,17 @@
 //! Applications own encryption, wallet actions, acknowledgement and retries.
 mod recipient_batch;
 mod recipient_payment;
+mod single_payment;
 pub mod transport;
 pub mod types;
 pub use bsv;
-pub use recipient_batch::{BatchRecipient, RecipientBatch, RecipientBatchPlan};
+pub use recipient_batch::{
+    BatchDeliveryStatus, BatchFeeTotals, BatchRecipient, LegacyBatchResult, RecipientBatch,
+    RecipientBatchPlan,
+};
 pub use recipient_payment::{RecipientPayment, RecipientPaymentPlan};
 use serde::{de::DeserializeOwned, Serialize};
+pub use single_payment::{LegacySinglePayment, LegacySinglePaymentPlan};
 use transport::{Request, Transport};
 pub use types::*;
 use url::Url;
@@ -80,6 +85,17 @@ impl<T: Transport> Client<T> {
         query: Vec<(&str, String)>,
         body: Option<Vec<u8>>,
     ) -> Result<R, Error> {
+        let request = self.request(method, path, query, body)?;
+        self.decode(self.transport.execute(request).await?)
+    }
+
+    fn request(
+        &self,
+        method: &'static str,
+        path: &str,
+        query: Vec<(&str, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Request, Error> {
         let mut url = self
             .origin
             .join(path)
@@ -87,10 +103,10 @@ impl<T: Transport> Client<T> {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let response = self
-            .transport
-            .execute(Request { url, method, body })
-            .await?;
+        Ok(Request { url, method, body })
+    }
+
+    fn decode<R: DeserializeOwned>(&self, response: transport::Response) -> Result<R, Error> {
         if response.body.len() > self.max_response_bytes {
             return Err(Error::ResponseTooLarge);
         }
@@ -112,7 +128,8 @@ impl<T: Transport> Client<T> {
             .await
     }
     pub async fn send(&self, request: &SendRequest) -> Result<SendResponse, Error> {
-        self.send_message(&request.message, None).await
+        self.send_message(&request.message, None::<&RecipientPayment>, None)
+            .await
     }
 
     /// Submit a caller-prepared single-recipient fee with no operator fee.
@@ -129,35 +146,45 @@ impl<T: Transport> Client<T> {
                 "message recipient does not match the payment output",
             ));
         }
-        self.send_message(&request.message, Some(payment)).await
+        self.send_message(&request.message, Some(payment), None)
+            .await
     }
 
-    async fn send_message(
+    async fn send_message<P: Serialize>(
         &self,
         m: &Message,
-        payment: Option<&RecipientPayment>,
+        payment: Option<&P>,
+        expected_operator: Option<&str>,
     ) -> Result<SendResponse, Error> {
-        key(&m.recipient)?;
-        exact(&m.message_box, 128)?;
-        exact(&m.message_id, 256)?;
-        if m.body.len() > 4 * 1024 * 1024 {
-            return Err(invalid("body exceeds 4 MiB"));
-        }
+        validate_outgoing_message(m)?;
         #[derive(Serialize)]
-        struct Body<'a> {
+        struct Body<'a, P> {
             message: &'a Message,
             #[serde(skip_serializing_if = "Option::is_none")]
-            payment: Option<&'a RecipientPayment>,
+            payment: Option<&'a P>,
         }
-        let response: SendResponse = self
-            .post(
+        let body = Body {
+            message: m,
+            payment,
+        };
+        let response: SendResponse = if let Some(operator) = expected_operator {
+            let request = self.request(
+                "POST",
                 "/sendMessage",
-                &Body {
-                    message: m,
-                    payment,
-                },
-            )
-            .await?;
+                vec![],
+                Some(serde_json::to_vec(&body)?),
+            )?;
+            let (response, signer) = self.transport.execute_with_identity(request).await?;
+            let result = self.decode(response)?;
+            if signer.as_deref() != Some(operator) {
+                return Err(Error::Protocol(
+                    "send response operator does not match the quote".into(),
+                ));
+            }
+            result
+        } else {
+            self.post("/sendMessage", &body).await?
+        };
         if response.results.len() != 1
             || !response.results[0]
                 .recipient
@@ -286,6 +313,16 @@ impl<T: Transport> Client<T> {
         Ok(response)
     }
 }
+fn validate_outgoing_message(message: &Message) -> Result<(), Error> {
+    key(&message.recipient)?;
+    exact(&message.message_box, 128)?;
+    exact(&message.message_id, 256)?;
+    if message.body.len() > 4 * 1024 * 1024 {
+        return Err(invalid("body exceeds 4 MiB"));
+    }
+    Ok(())
+}
+
 fn invalid(message: &str) -> Error {
     Error::InvalidInput(message.into())
 }

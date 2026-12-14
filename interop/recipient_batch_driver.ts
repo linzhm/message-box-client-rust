@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { P2PKH, PrivateKey, ProtoWallet, PublicKey, Transaction } from '@bsv/sdk'
 import { MessageBoxClient } from '@reference/messagebox-client'
 import { KnexPaymentReplayStore } from '@reference/payment-replay'
+import { up as createPaymentIntents } from '@reference/payment-intents'
 import { postAuth } from '@reference/routes'
 import { bindMessageBoxRuntime } from '@reference/runtime'
 import { createInteropDatabase } from './test_database'
@@ -11,16 +12,26 @@ import { syntheticAction } from './synthetic_payment'
 
 const upstream = '0eb7779e792bfe724a8ec5c7076c59704eccc414'
 const host = 'http://127.0.0.1:5002'
-const messageBox = 'recipient-paid-batch-v1'
+const caseName = process.env.MESSAGEBOX_OPERATOR_FEE_CASE ?? 'recipient-only'
+assert.ok(['recipient-only', 'operator-only', 'combined'].includes(caseName))
+const operatorFee = caseName === 'recipient-only' ? 0 : 37
+const messageBox = caseName === 'recipient-only' ? 'recipient-paid-batch-v1' : caseName + '-paid-batch-v1'
 const ciphertext = 'AAECAwQFBgcICQ=='
 const body = { encryptedMessage: ciphertext }
 const senderKey = new PrivateKey(22)
 const sender = senderKey.toPublicKey().toString()
-const operator = new PrivateKey(11).toPublicKey().toString()
+const operatorKey = new PrivateKey(11)
+const operator = operatorKey.toPublicKey().toString()
 const receiverKeys = [new PrivateKey(33), new PrivateKey(44)]
-const fees = [19, 23]
+const fees = caseName === 'operator-only' ? [0, 0] : [19, 23]
+const totalRecipientFees = fees.reduce((total, fee) => total + fee, 0)
 const ids = ['11'.repeat(32), '22'.repeat(32)]
 const recipients = receiverKeys.map(key => key.toPublicKey().toString())
+const blocked = operatorFee > 0 ? [new PrivateKey(55).toPublicKey().toString()] : []
+const quotedRecipients = [...recipients, ...blocked]
+const expectedSatoshis = [2 * operatorFee, ...fees].filter(fee => fee > 0)
+const totalPayment = expectedSatoshis.reduce((total, amount) => total + amount, 0)
+const offset = operatorFee > 0 ? 1 : 0
 
 type Exchange = { status: number; body: any }
 
@@ -65,12 +76,38 @@ async function main() {
       table.timestamp('created_at').notNullable()
       table.timestamp('expires_at').nullable()
     })
+    let operatorAcceptances = 0
+    const operatorWallet = new ProtoWallet(operatorKey)
+    if (operatorFee > 0) {
+      await createPaymentIntents(db)
+      await db('server_fees').insert({ message_box: messageBox, delivery_fee: operatorFee })
+      operatorWallet.internalizeAction = async ({ tx, outputs, description }) => {
+        assert.equal(description, 'MessageBox delivery payment (batch)')
+        assert.equal(outputs.length, 1)
+        const [output] = outputs
+        assert.equal(output.outputIndex, 0)
+        assert.equal(output.protocol, 'wallet payment')
+        assert.ok(output.paymentRemittance)
+        const { derivationPrefix, derivationSuffix, senderIdentityKey } = output.paymentRemittance
+        assert.equal(senderIdentityKey, sender)
+        const { publicKey } = await operatorWallet.getPublicKey({
+          protocolID: [2, '3241645161d8'], keyID: derivationPrefix + ' ' + derivationSuffix,
+          counterparty: senderIdentityKey, forSelf: true,
+        })
+        const frame = Transaction.fromAtomicBEEF(tx).outputs[0]
+        assert.equal(frame.satoshis, 2 * operatorFee)
+        assert.equal(frame.lockingScript.toHex(), new P2PKH().lock(PublicKey.fromString(publicKey).toAddress()).toHex())
+        operatorAcceptances += 1
+        return { accepted: true, isMerge: false }
+      }
+    }
     bindMessageBoxRuntime({
       knex: db, paymentReplayStore: new KnexPaymentReplayStore(db),
+      ...(operatorFee > 0 ? { wallet: operatorWallet } : {}),
       async paymentTransactionVerifier(bytes) {
         const tx = Transaction.fromAtomicBEEF(bytes)
         assert.equal(tx.inputs[0].sourceTransaction?.inputs.length, 0)
-        assert.deepEqual(tx.outputs.map(output => output.satoshis), fees)
+        assert.deepEqual(tx.outputs.map(output => output.satoshis), expectedSatoshis)
         return true
       },
     })
@@ -78,6 +115,10 @@ async function main() {
       assert.equal((await dispatch('POST', '/permissions/set', recipient, {
         messageBox, recipientFee: fees[index],
       })).status, 200)
+    }
+
+    for (const recipient of blocked) {
+      assert.equal((await dispatch('POST', '/permissions/set', recipient, { messageBox, recipientFee: -1 })).status, 200)
     }
 
     const wallet = new ProtoWallet(senderKey)
@@ -92,7 +133,7 @@ async function main() {
       assert.equal(description, 'MessageBox delivery payment (batch)')
       assert.equal(options?.randomizeOutputs, false)
       assert.equal(options?.acceptDelayedBroadcast, false)
-      assert.deepEqual(outputs?.map(output => output.satoshis), fees)
+      assert.deepEqual(outputs?.map(output => output.satoshis), expectedSatoshis)
       return syntheticAction(outputs!)
     }
     let request: any
@@ -105,11 +146,15 @@ async function main() {
     const input = process.env.MESSAGEBOX_PAID_BATCH_INPUT
     if (input == null) {
       const result = await client.sendMessageToRecipients({
-        recipients, messageBox, body, skipEncryption: true, maximumPayment: 42,
+        recipients: quotedRecipients, messageBox, body, skipEncryption: true, maximumPayment: totalPayment,
       }, host)
       assert.equal(result.status, 'success')
       assert.deepEqual(result.sent, recipients.map((recipient, index) => ({ recipient, messageId: ids[index] })))
-      assert.deepEqual(result.totals, { deliveryFees: 0, recipientFees: 42, totalForPayableRecipients: 42 })
+      assert.deepEqual(result.blocked, blocked)
+      assert.deepEqual(result.totals, {
+        deliveryFees: operatorFee * quotedRecipients.length, recipientFees: totalRecipientFees,
+        totalForPayableRecipients: operatorFee * quotedRecipients.length + totalRecipientFees,
+      })
     } else {
       const capture = JSON.parse(await readFile(input, 'utf8'))
       assert.equal(capture.upstream, upstream)
@@ -117,6 +162,18 @@ async function main() {
       assert.deepEqual(request.message, {
         recipients, messageBox, messageId: ids, body: JSON.stringify(body),
       })
+      if (process.env.MESSAGEBOX_LEGACY_RECOVERY === '1') {
+        assert.ok(operatorFee > 0)
+        await db.raw("CREATE TRIGGER fail_claim BEFORE INSERT ON payment_replays BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END")
+        const first = await dispatch('POST', '/sendMessage', sender, request)
+        assert.equal(first.status, 503)
+        assert.equal(first.body.code, 'ERR_PAYMENT_UNAVAILABLE')
+        assert.equal(operatorAcceptances, 1)
+        for (const recipient of recipients) {
+          assert.deepEqual((await dispatch('POST', '/listMessages', recipient, { messageBox })).body.messages, [])
+        }
+        await db.raw('DROP TRIGGER fail_claim')
+      }
       sent = await dispatch('POST', '/sendMessage', sender, request)
       assert.equal(sent.status, 200, JSON.stringify(sent.body))
       assert.deepEqual(sent.body.results, recipients.map((recipient, index) => ({ recipient, messageId: ids[index] })))
@@ -125,15 +182,21 @@ async function main() {
     const anyone = (await new ProtoWallet('anyone').getPublicKey({ identityKey: true })).publicKey
     assert.deepEqual(
       request.payment.outputs.map((output: any) => [output.outputIndex, output.paymentRemittance.senderIdentityKey]),
-      [[0, anyone], [1, anyone]],
+      [
+        ...(operatorFee > 0 ? [[0, sender]] : []),
+        ...fees.filter(fee => fee > 0).map((_, index) => [index + offset, anyone]),
+      ],
     )
     const listed: Exchange[] = []
     const acknowledged: Exchange[] = []
     for (const [index, recipient] of recipients.entries()) {
       const receiverWallet = new ProtoWallet(receiverKeys[index])
-      const expectedPayment = { ...request.payment, outputs: [request.payment.outputs[index]] }
+      const expectsPayment = fees[index] > 0
+      const expectedPayment = { ...request.payment, outputs: [request.payment.outputs[index + offset]] }
       let accepted = false
+      let listedOnce = false
       receiverWallet.internalizeAction = async ({ tx, outputs, description }) => {
+        assert.ok(expectsPayment)
         assert.equal(description, 'MessageBox delivery payment (batch)')
         assert.deepEqual(tx, expectedPayment.tx)
         assert.deepEqual(outputs, expectedPayment.outputs)
@@ -142,7 +205,7 @@ async function main() {
           protocolID: [2, '3241645161d8'], keyID: derivationPrefix + ' ' + derivationSuffix,
           counterparty: senderIdentityKey, forSelf: true,
         })
-        const output = Transaction.fromAtomicBEEF(tx).outputs[index]
+        const output = Transaction.fromAtomicBEEF(tx).outputs[index + offset]
         assert.equal(output.satoshis, fees[index])
         assert.equal(output.lockingScript.toHex(), new P2PKH().lock(PublicKey.fromString(publicKey).toAddress()).toHex())
         accepted = true
@@ -152,22 +215,30 @@ async function main() {
       // raw envelope and never treats these bytes as a real encrypted message.
       receiverWallet.decrypt = async () => ({ plaintext: [] })
       const receiver = connect(receiverWallet, recipient, (path, _, result) => {
-        if (path === '/listMessages' && !accepted) listed.push(result)
+        if (path === '/listMessages' && !listedOnce) {
+          listed.push(result)
+          listedOnce = true
+        }
         if (path === '/acknowledgeMessage') {
-          assert.ok(accepted)
+          assert.equal(accepted, expectsPayment)
           acknowledged.push(result)
         }
       })
       const rows = await receiver.listMessages({ messageBox, host })
       assert.equal(rows.length, 1)
       assert.equal(rows[0].messageId, ids[index])
-      assert.equal(rows[0].paymentOutcome, 'internalized')
+      if (expectsPayment) assert.equal(rows[0].paymentOutcome, 'internalized')
       const [stored] = listed[index].body.messages
-      assert.deepEqual(JSON.parse(stored.body), { message: JSON.stringify(body), payment: expectedPayment })
+      assert.deepEqual(JSON.parse(stored.body), {
+        message: JSON.stringify(body), ...(expectsPayment ? { payment: expectedPayment } : {}),
+      })
       assert.equal(await receiver.acknowledgeMessage({ messageIds: [ids[index]], host }), 'success')
       assert.deepEqual(await receiver.listMessages({ messageBox, host }), [])
     }
 
+    const exactReplay = await dispatch('POST', '/sendMessage', sender, request)
+    assert.equal(exactReplay.status, 409)
+    assert.equal(exactReplay.body.code, 'ERR_PAYMENT_REPLAYED')
     const replay = await dispatch('POST', '/sendMessage', sender, {
       ...request, message: { ...request.message, messageId: ['batch-replay-a', 'batch-replay-b'] },
     })
@@ -179,14 +250,48 @@ async function main() {
     const claims = await db('payment_replays').select()
     assert.equal(claims.length, 1)
     assert.equal(claims[0].expires_at, null)
-    assert.equal(await db.schema.hasTable('message_payment_intents'), false)
+    assert.equal(operatorAcceptances, operatorFee > 0 ? 1 : 0)
+    if (operatorFee > 0) {
+      const intent = await db('message_payment_intents').first()
+      assert.equal(intent.status, 'completed')
+      const refused = await dispatch('POST', '/sendMessage', sender, {
+        ...request, message: { ...request.message, recipients: quotedRecipients,
+          messageId: [...ids, 'raw-blocked-row'] },
+      })
+      assert.equal(refused.status, 403)
+      assert.deepEqual(refused.body.blockedRecipients, blocked)
+      assert.equal(operatorAcceptances, 1)
+    } else {
+      assert.equal(await db.schema.hasTable('message_payment_intents'), false)
+    }
+
+    let partial
+    if (input == null && operatorFee > 0) {
+      const simulated = new MessageBoxClient({
+        host, walletClient: wallet, serverIdentityKeysByHost: { [host]: operator },
+      })
+      simulated.authFetch.fetch = async url => {
+        const path = new URL(String(url)).pathname
+        const payload = path === '/permissions/quote'
+          ? quote!.body
+          : { ...sent!.body, results: sent!.body.results.slice(0, 1) }
+        return Response.json(payload, { headers: { 'x-bsv-auth-identity-key': operator } })
+      }
+      partial = await simulated.sendMessageToRecipients({
+        recipients: quotedRecipients, messageBox, body, skipEncryption: true, maximumPayment: totalPayment,
+      }, host)
+      assert.equal(partial.status, 'partial')
+      assert.deepEqual(partial.sent, sent!.body.results.slice(0, 1))
+      assert.deepEqual(partial.blocked, blocked)
+    }
 
     const output = process.env.MESSAGEBOX_PAID_BATCH_OUTPUT
     if (output != null) {
       assert.ok(quote)
       assert.ok(sent)
       await writeFile(output, JSON.stringify({
-        upstream, sender, operator, recipients, fees, ids, ciphertext, request, quote, sent, listed, acknowledged,
+        upstream, sender, operator, recipients, fees, ids, ciphertext, operatorFee, blocked, quotedRecipients,
+        request, quote, sent, listed, acknowledged, partial,
       }, null, 2) + '\n', { flag: 'wx' })
     }
     const freeBox = 'free-batch-regression'
@@ -202,7 +307,9 @@ async function main() {
       assert.deepEqual(JSON.parse(rows[0].body), { message: JSON.stringify(body) })
     }
     console.log((input == null ? 'TS client' : 'Rust client wire') +
-      ' → pinned TS: 0/42 sats, outputs 0 and 1, scoped receipts, acceptance and ack, replay refusal, free batch')
+      (operatorFee > 0
+        ? ' → pinned TS: 74/' + totalRecipientFees + ' sats, blocked row filtered, operator output 0, isolated receipts, ack, replay, free batch'
+        : ' → pinned TS: 0/42 sats, outputs 0 and 1, scoped receipts, acceptance and ack, replay refusal, free batch'))
   } finally {
     await db.destroy()
   }
