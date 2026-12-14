@@ -162,6 +162,13 @@ impl BoundRequestPayment {
     /// Encode the BRC-118 JSON application body and payment as an exact, bounded
     /// frame. The adapter must sign both these bytes and the full Content-Type.
     pub fn multipart(&self) -> Result<MultipartRequestPayment<'_>, Error> {
+        self.multipart_with_type("application/json")
+    }
+
+    pub(crate) fn multipart_with_type(
+        &self,
+        media: &'static str,
+    ) -> Result<MultipartRequestPayment<'_>, Error> {
         const MAX_BODY: usize = 4 * 1024 * 1024;
         if !self.permits_multipart {
             return Err(invalid(
@@ -179,7 +186,7 @@ impl BoundRequestPayment {
             self.header
         );
         let body_part = format!(
-            "{delimiter}\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: application/json\r\n\r\n"
+            "{delimiter}\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: {media}\r\n\r\n"
         );
         let closing = format!("{delimiter}--\r\n");
         let length = payment_part.len()

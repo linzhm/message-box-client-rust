@@ -119,7 +119,10 @@ async function exercise(origin: string, mode: 'header' | 'multipart', runtime: '
   assert.equal(inquiry.headers.get('x-bsv-payment-transports'), mode === 'multipart' ? 'header,multipart' : 'header')
   assert.equal(preparationCount, 0)
 
-  const paid = await auth.fetch(listUrl, { ...options, body: JSON.stringify(list) })
+  const paid = await auth.fetch(listUrl, mode === 'multipart' ? {
+    ...options, headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ messageBox: list.messageBox }).toString(),
+  } : { ...options, body: JSON.stringify(list) })
   assert.equal(paid.status, 200)
   assert.equal(paid.headers.get('x-bsv-payment-satoshis-paid'), '55')
   assert.deepEqual((await paid.json()).messages, [])
@@ -258,6 +261,47 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
     const app = express()
     if (mode === 'header') app.use(express.json())
     app.use(createAuthMiddleware({ wallet: wallet as any, captureRawBody: mode === 'multipart' }))
+    // Optional SDK hints and a repeated signed challenge are test stimuli.
+    // The default MessageBox app requests no application certificates.
+    let prefix: string | undefined
+    let firstPayment: string | undefined
+    let attempts = 0
+    if (automatic) app.use((req, res, next) => {
+      res.set('x-bsv-payment-known-txids', ['AB'.repeat(32), 'ignored', 'ab'.repeat(32)].join(','))
+      if (mode === 'header' && req.path === '/listMessages') {
+        const payment = req.get('x-bsv-payment')
+        if (!payment) {
+          res.once('finish', () => {
+            if (res.statusCode === 402) prefix = String(res.getHeader('x-bsv-payment-derivation-prefix'))
+          })
+        } else {
+          if (attempts === 4) {
+            attempts++
+            assert(prefix)
+            res.status(402).set({
+              'x-bsv-payment-derivation-prefix': prefix,
+              'x-bsv-payment-satoshis-required': '56',
+              'x-bsv-payment-version': '1.0',
+              'x-bsv-payment-transports': 'header',
+            }).json({ code: 'ERR_PAYMENT_REQUIRED' })
+            return
+          }
+          firstPayment ??= payment
+          assert.equal(payment, firstPayment)
+          if (++attempts < 3) {
+            assert(prefix)
+            res.status(402).set({
+              'x-bsv-payment-derivation-prefix': prefix,
+              'x-bsv-payment-satoshis-required': '55',
+              'x-bsv-payment-version': '1.0',
+              'x-bsv-payment-transports': 'header',
+            }).json({ code: 'ERR_PAYMENT_REQUIRED' })
+            return
+          }
+        }
+      }
+      next()
+    })
     app.use(createPaymentMiddleware({
       wallet: wallet as any, replayStore, enableMultipart: mode === 'multipart',
       calculateRequestPrice: request => request.path === '/sendMessage'
@@ -275,7 +319,8 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
       assert(address && typeof address !== 'string')
       const origin = `http://127.0.0.1:${address.port}`
       if (automatic) {
-        await exercisePaidClient(rustClient, origin, mode, true)
+        await exercisePaidClient(rustClient, origin, mode, true, true)
+        if (mode === 'header') assert.equal(attempts, 5) // three attempts, explicit replay and a separate changed challenge
         return
       }
       if (mode === 'header') await exercise(origin, 'header', 'TS', true)
@@ -308,11 +353,12 @@ async function tsFixture(rustClient: string, mode: 'header' | 'multipart', autom
   }
 }
 
-async function exercisePaidClient(executable: string, origin: string, mode: 'header' | 'multipart', mixed: boolean) {
+async function exercisePaidClient(executable: string, origin: string, mode: 'header' | 'multipart', mixed: boolean, hint = false) {
   const child = spawn(executable, ['--ignored', '--exact', 'ordinary_client_negotiates_once_and_checks_the_signed_receipt'], {
     stdio: 'inherit',
     env: {
       MESSAGEBOX_PAID_HTTP_ORIGIN: origin,
+      ...(hint ? { MESSAGEBOX_HINT: '1' } : {}),
       MESSAGEBOX_PAID_HTTP_MODE: mode,
       ...(mixed ? { MESSAGEBOX_PAID_HTTP_MIXED: '1' } : {}),
     },
@@ -325,6 +371,7 @@ async function exercisePaidClient(executable: string, origin: string, mode: 'hea
 async function main() {
   const paidClient = process.env.MESSAGEBOX_BRC105_PAID_CLIENT
   if (paidClient) {
+    await fixture('multipart')
     await fixture('header', paidClient, true)
     await fixture('multipart', paidClient)
     await tsFixture(paidClient, 'header', true)

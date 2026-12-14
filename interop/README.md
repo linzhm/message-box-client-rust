@@ -292,7 +292,7 @@ The transport uses the SDK Peer for authentication, preserves the full
 multipart Content-Type and keeps each exchange on the configured origin.
 After validating the signed challenge and cap, it asks the wallet to
 prepare the output with `noSend`, verifies the BEEF, then requests
-`sendWith` for that transaction. It retries the HTTP request once and
+`sendWith` for that transaction. It reuses the saved HTTP payment and
 verifies the signed paid amount. If the outcome is uncertain, the grant
 stays consumed and the error carries the transaction ID. After confirmed
 wallet submission, `repeat_submitted_request` sends the saved evidence
@@ -312,5 +312,21 @@ operator remittance. A recipient-only body payment remains eligible.
 This runs ordinary Client list and mixed-fee send against the pinned TS
 and Rust loopback adapters with public test identities. It covers no
 grant, an insufficient cap, a single synthetic payment, signed receipts
-and exact replay. Certificate negotiation, the TS SDK's configurable
-internal retries and known-transaction-ID hint are outside this entry.
+and exact replay. The pinned app uses mutual authentication without an
+application certificate request. Explicit certificate disclosure remains unsupported.
+
+The paid request defaults to three attempts. Use `with_payment_attempts(1)`
+on the grant to disable automatic repeats, or select two or three attempts.
+Only an identical signed challenge or an exchange timeout permits a repeat.
+A changed price, prefix, version or transport requires reconciliation.
+The TS fixture repeats the signed challenge twice before normal admission,
+then checks a separate changed-price refusal. It also injects the optional
+signed `x-bsv-payment-known-txids` hint. The wallet receives up to 256
+unique lower-case IDs in order. Stock MessageBox does not send this hint.
+
+On a host configured for raw capture, opt into `PaidAuthFetch::with_form_list()`
+for URL-encoded list fields. Numeric pagination requires JSON. The harness
+checks this form profile in both directions over multipart, including the
+signed 55-sat receipt and 409 replay. Mixed sends retain JSON and a separate
+19-sat recipient payment. Generic binary and text payloads, explicit
+certificate exchange, timeout injection and funded settlement are untested.

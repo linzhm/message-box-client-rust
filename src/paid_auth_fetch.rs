@@ -32,6 +32,7 @@ pub struct RequestChargeAuthorization {
     path: String,
     maximum_satoshis: u64,
     transport: PaymentTransport,
+    attempts: u8,
 }
 
 impl RequestChargeAuthorization {
@@ -57,7 +58,17 @@ impl RequestChargeAuthorization {
             path: path.to_owned(),
             maximum_satoshis,
             transport,
+            attempts: 3,
         })
+    }
+
+    /// Limit paid HTTP attempts, including the first. Wallet submission stays single-use.
+    pub fn with_payment_attempts(mut self, attempts: u8) -> Result<Self, Error> {
+        if !(1..=3).contains(&attempts) {
+            return Err(invalid("paid HTTP attempts must be between one and three"));
+        }
+        self.attempts = attempts;
+        Ok(self)
     }
 }
 
@@ -92,6 +103,7 @@ pub struct PaidAuthFetch<W> {
     http: FixedAuthHttp,
     wallet: Arc<W>,
     charge: Mutex<Charge>,
+    form_list: bool,
 }
 
 impl<W: WalletInterface + 'static> PaidAuthFetch<W> {
@@ -106,7 +118,15 @@ impl<W: WalletInterface + 'static> PaidAuthFetch<W> {
             http: FixedAuthHttp::new(origin, operator, Duration::from_secs(30))?,
             wallet,
             charge: Mutex::new(Charge::Disabled),
+            form_list: false,
         })
+    }
+
+    /// Use URL-encoded fields for list requests on a raw-body-enabled host.
+    /// Use JSON for numeric pagination. Message submission always keeps its typed JSON representation.
+    pub fn with_form_list(mut self) -> Self {
+        self.form_list = true;
+        self
     }
 
     pub fn authorize_once(self, authorization: RequestChargeAuthorization) -> Result<Self, Error> {
@@ -151,11 +171,29 @@ impl<W: WalletInterface + 'static> PaidAuthFetch<W> {
         Ok(response.response)
     }
 
-    async fn fetch(&self, request: Request) -> Result<Response, Error> {
-        let initial = self
-            .http
-            .request(self.wallet.clone(), WireRequest::json(request.clone()))
-            .await?;
+    async fn fetch(&self, mut request: Request) -> Result<Response, Error> {
+        let form = self.form_list
+            && request.method == "POST"
+            && request.url.path().ends_with("/listMessages");
+        if form {
+            let list: crate::ListRequest =
+                serde_json::from_slice(request.body.as_deref().unwrap_or_default())
+                    .map_err(|_| invalid("invalid list fields"))?;
+            let mut fields = url::form_urlencoded::Serializer::new(String::new());
+            fields.append_pair("messageBox", &list.message_box);
+            if let Some(id) = list.message_id {
+                fields.append_pair("messageId", &id);
+            }
+            if list.limit.is_some() || list.offset.is_some() {
+                return Err(invalid("pagination requires numeric JSON fields"));
+            }
+            request.body = Some(fields.finish().into_bytes());
+        }
+        let mut inquiry = WireRequest::json(request.clone());
+        if form {
+            inquiry.headers = vec![("content-type", FORM.into())];
+        }
+        let initial = self.http.request(self.wallet.clone(), inquiry).await?;
         if initial.response.status != 402 {
             return Ok(initial.response);
         }
@@ -171,7 +209,7 @@ impl<W: WalletInterface + 'static> PaidAuthFetch<W> {
                 .unwrap_or_default(),
             transports: initial.header("x-bsv-payment-transports"),
         };
-        let Some((cap, transport)) = ({
+        let Some((cap, transport, attempts)) = ({
             let mut state = self.charge.lock().map_err(state_error)?;
             match &*state {
                 Charge::Ready(grant)
@@ -190,7 +228,8 @@ impl<W: WalletInterface + 'static> PaidAuthFetch<W> {
                                     "request pricing and a legacy operator fee cannot be combined",
                                 ));
                             }
-                            let settings = (grant.maximum_satoshis, grant.transport);
+                            let settings =
+                                (grant.maximum_satoshis, grant.transport, grant.attempts);
                             *state = Charge::Started;
                             Some(settings)
                         }
@@ -215,12 +254,14 @@ impl<W: WalletInterface + 'static> PaidAuthFetch<W> {
             None,
         )
         .await?;
+        let mut options = plan.action_options();
+        options.known_txids = known_txids(initial.header("x-bsv-payment-known-txids"));
         let prepared = self
             .wallet
             .create_action(
                 action_args(
                     plan.action_description(),
-                    plan.action_options(),
+                    options,
                     Some(vec![plan.output().clone()]),
                 ),
                 None,
@@ -250,7 +291,7 @@ impl<W: WalletInterface + 'static> PaidAuthFetch<W> {
                 ));
             }
             let bound = plan.bind(tx)?;
-            let wire = payment_wire(&bound, transport)?;
+            let wire = payment_wire(&bound, transport, form)?;
             Ok((transaction_id, bound, wire))
         };
         let (transaction_id, bound, wire) = match validate() {
@@ -308,13 +349,38 @@ impl<W: WalletInterface + 'static> PaidAuthFetch<W> {
             wire: wire.clone(),
             receipt: None,
         }));
-        let response = self
-            .http
-            .request(self.wallet.clone(), wire)
-            .await
-            .map_err(|_| reconcile())?;
-        self.record_receipt(&response)?;
-        Ok(response.response)
+        // Only repeat the saved HTTP request, outside wallet submission.
+        // Each exchange independently authenticates the same pinned peer.
+        for attempt in 1..=attempts {
+            match self.http.request(self.wallet.clone(), wire.clone()).await {
+                Ok(response) if response.response.status == 402 => {
+                    if response.header("x-bsv-payment-satoshis-paid").is_some()
+                        || [
+                            "version",
+                            "derivation-prefix",
+                            "satoshis-required",
+                            "transports",
+                        ]
+                        .iter()
+                        .any(|suffix| {
+                            let name = format!("x-bsv-payment-{suffix}");
+                            response.header(&name) != initial.header(&name)
+                        })
+                    {
+                        return Err(reconcile());
+                    }
+                }
+                Ok(response) => {
+                    self.record_receipt(&response)?;
+                    return Ok(response.response);
+                }
+                Err(Error::Timeout) if attempt < attempts => {
+                    tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+                }
+                Err(_) => return Err(reconcile()),
+            }
+        }
+        Err(reconcile())
     }
 
     fn record_receipt(&self, response: &SignedResponse) -> Result<(), Error> {
@@ -410,12 +476,17 @@ fn carries_legacy_operator_fee(request: &Request) -> bool {
 fn payment_wire(
     bound: &BoundRequestPayment,
     selected: PaymentTransport,
+    form: bool,
 ) -> Result<WireRequest, Error> {
     let (name, value) = bound.header();
     if selected == PaymentTransport::Multipart
         || selected == PaymentTransport::Automatic && value.len() > 8192
     {
-        let multipart = bound.multipart()?;
+        let multipart = if form {
+            bound.multipart_with_type(FORM)?
+        } else {
+            bound.multipart()?
+        };
         let mut request = multipart.request.clone();
         request.body = Some(multipart.body);
         return Ok(WireRequest {
@@ -427,6 +498,9 @@ fn payment_wire(
         return Err(invalid("request payment exceeds header transport limit"));
     }
     let mut wire = WireRequest::json(bound.request().clone());
+    if form {
+        wire.headers = vec![("content-type", FORM.into())];
+    }
     wire.headers.push((name, value.to_owned()));
     Ok(wire)
 }
@@ -437,4 +511,34 @@ fn wallet_error(_: impl std::fmt::Display) -> Error {
 
 fn state_error<T>(_: std::sync::PoisonError<T>) -> Error {
     invalid("request payment state unavailable")
+}
+
+const FORM: &str = "application/x-www-form-urlencoded";
+
+fn known_txids(header: Option<&str>) -> Option<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let values: Vec<_> = header?
+        .split(',')
+        .map(str::trim)
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .filter(|v| seen.insert(v.clone()))
+        .take(256)
+        .collect();
+    (!values.is_empty()).then_some(values)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hints_follow_sdk_order_and_limit() {
+        let input = (0..260)
+            .map(|i| format!("{i:064X}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ids = super::known_txids(Some(&input)).unwrap();
+        assert_eq!(ids.len(), 256);
+        assert_eq!(ids[255], format!("{:064x}", 255));
+        assert_eq!(super::known_txids(Some("invalid,")), None);
+    }
 }

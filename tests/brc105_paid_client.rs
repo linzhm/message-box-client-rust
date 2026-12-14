@@ -73,6 +73,11 @@ impl WalletWire for SyntheticWallet {
                             .collect(),
                     );
                 } else {
+                    if std::env::var_os("MESSAGEBOX_HINT").is_some() {
+                        assert_eq!(options.known_txids, Some(vec!["ab".repeat(32)]));
+                    } else {
+                        assert!(options.known_txids.is_none());
+                    }
                     let encoded = serde_json::to_value(&options).unwrap();
                     assert_eq!(encoded["noSend"], true);
                     assert_eq!(encoded["acceptDelayedBroadcast"], false);
@@ -136,7 +141,7 @@ async fn ordinary_client_negotiates_once_and_checks_the_signed_receipt() {
     let wallet = wallet(2, calls.clone());
     let list = ListRequest {
         message_box: "request-payment".into(),
-        limit: Some(1),
+        limit: (mode == PaymentTransport::Header).then_some(1),
         ..Default::default()
     };
 
@@ -158,11 +163,25 @@ async fn ordinary_client_negotiates_once_and_checks_the_signed_receipt() {
     ));
     assert!(calls.lock().unwrap().prepared.is_empty());
 
-    let auth = PaidAuthFetch::new(&origin, &operator, wallet.clone())
-        .unwrap()
+    let auth = PaidAuthFetch::new(&origin, &operator, wallet.clone()).unwrap();
+    let auth = if mode == PaymentTransport::Multipart {
+        auth.with_form_list()
+    } else {
+        auth
+    };
+    let auth = auth
         .authorize_once(RequestChargeAuthorization::new("POST", "/listMessages", 55, mode).unwrap())
         .unwrap();
     let client = Client::new(&origin, auth).unwrap();
+    if mode == PaymentTransport::Multipart {
+        let mut paged = list.clone();
+        paged.limit = Some(1);
+        assert!(matches!(
+            client.list(&paged).await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(calls.lock().unwrap().prepared.is_empty());
+    }
     assert!(client.list(&list).await.unwrap().messages.is_empty());
     let receipt = client.request_payment_receipt().unwrap().unwrap();
     assert_eq!(receipt.satoshis_paid, 55);
@@ -180,6 +199,25 @@ async fn ordinary_client_negotiates_once_and_checks_the_signed_receipt() {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.prepared, [receipt.transaction_id]);
         assert_eq!(calls.submitted, calls.prepared);
+    }
+
+    if mode == PaymentTransport::Header && std::env::var_os("MESSAGEBOX_HINT").is_some() {
+        let changed_calls = Arc::new(Mutex::new(Calls::default()));
+        let auth = PaidAuthFetch::new(&origin, &operator, self::wallet(2, changed_calls.clone()))
+            .unwrap()
+            .authorize_once(
+                RequestChargeAuthorization::new("POST", "/listMessages", 55, mode).unwrap(),
+            )
+            .unwrap();
+        let changed = Client::new(&origin, auth).unwrap();
+        let Err(Error::RequestPaymentOutcomeUnknown { transaction_id }) = changed.list(&list).await
+        else {
+            panic!("expected reconciliation")
+        };
+        assert!(changed.request_payment_receipt().unwrap().is_none());
+        let counts = changed_calls.lock().unwrap();
+        assert_eq!(counts.prepared, [transaction_id]);
+        assert_eq!(counts.submitted, counts.prepared);
     }
 
     if mixed {
