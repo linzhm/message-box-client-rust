@@ -82,14 +82,71 @@ pub(crate) async fn planned_recipient_output(
     satoshis: u64,
     output_index: u32,
 ) -> Result<(String, CreateActionOutput, InternalizeOutput), Error> {
-    key(recipient)?;
-    let payee = PublicKey::from_string(recipient).map_err(|_| invalid("invalid recipient key"))?;
+    let anyone = PublicKey::from_string(ANYONE).map_err(|_| invalid("invalid anyone identity"))?;
+    planned_payment_output(
+        &ProtoWallet::anyone(),
+        anyone,
+        recipient,
+        satoshis,
+        output_index,
+        "Recipient message fee",
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn planned_operator_output(
+    wallet: &impl WalletInterface,
+    operator: &str,
+    satoshis: u64,
+    originator: Option<&str>,
+) -> Result<(CreateActionOutput, InternalizeOutput), Error> {
+    let sender = wallet
+        .get_public_key(
+            GetPublicKeyArgs {
+                identity_key: true,
+                protocol_id: None,
+                key_id: None,
+                counterparty: None,
+                privileged: false,
+                privileged_reason: None,
+                for_self: None,
+                seek_permission: None,
+            },
+            originator,
+        )
+        .await
+        .map_err(|error| Error::Wallet(error.to_string()))?
+        .public_key;
+    let (_, output, remittance) = planned_payment_output(
+        wallet,
+        sender,
+        operator,
+        satoshis,
+        0,
+        "MessageBox server delivery fee (batch)",
+        originator,
+    )
+    .await?;
+    Ok((output, remittance))
+}
+
+async fn planned_payment_output(
+    wallet: &impl WalletInterface,
+    sender: PublicKey,
+    payee: &str,
+    satoshis: u64,
+    output_index: u32,
+    description: &str,
+    originator: Option<&str>,
+) -> Result<(String, CreateActionOutput, InternalizeOutput), Error> {
+    key(payee)?;
+    let payee = PublicKey::from_string(payee).map_err(|_| invalid("invalid recipient key"))?;
     let recipient = payee.to_der_hex();
     let payment = Payment {
         derivation_prefix: random_bytes(32),
         derivation_suffix: random_bytes(32),
-        sender_identity_key: PublicKey::from_string(ANYONE)
-            .map_err(|_| invalid("invalid anyone identity"))?,
+        sender_identity_key: sender,
     };
     let encoded = serde_json::to_value(&payment)?;
     let prefix = encoded["derivationPrefix"]
@@ -98,7 +155,7 @@ pub(crate) async fn planned_recipient_output(
     let suffix = encoded["derivationSuffix"]
         .as_str()
         .ok_or_else(|| invalid("invalid derivation suffix"))?;
-    let derived = ProtoWallet::anyone()
+    let derived = wallet
         .get_public_key(
             GetPublicKeyArgs {
                 identity_key: false,
@@ -116,7 +173,7 @@ pub(crate) async fn planned_recipient_output(
                 for_self: None,
                 seek_permission: None,
             },
-            None,
+            originator,
         )
         .await
         .map_err(|error| Error::Wallet(error.to_string()))?
@@ -131,7 +188,7 @@ pub(crate) async fn planned_recipient_output(
     let output = CreateActionOutput {
         locking_script: Some(script.to_binary()),
         satoshis,
-        output_description: "Recipient message fee".into(),
+        output_description: description.into(),
         custom_instructions: Some(
             json!({
                 "derivationPrefix": prefix,

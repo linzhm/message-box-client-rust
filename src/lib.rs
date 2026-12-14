@@ -5,7 +5,10 @@ mod recipient_payment;
 pub mod transport;
 pub mod types;
 pub use bsv;
-pub use recipient_batch::{BatchRecipient, RecipientBatch, RecipientBatchPlan};
+pub use recipient_batch::{
+    BatchDeliveryStatus, BatchFeeTotals, BatchRecipient, LegacyBatchResult, RecipientBatch,
+    RecipientBatchPlan,
+};
 pub use recipient_payment::{RecipientPayment, RecipientPaymentPlan};
 use serde::{de::DeserializeOwned, Serialize};
 use transport::{Request, Transport};
@@ -80,6 +83,17 @@ impl<T: Transport> Client<T> {
         query: Vec<(&str, String)>,
         body: Option<Vec<u8>>,
     ) -> Result<R, Error> {
+        let request = self.request(method, path, query, body)?;
+        self.decode(self.transport.execute(request).await?)
+    }
+
+    fn request(
+        &self,
+        method: &'static str,
+        path: &str,
+        query: Vec<(&str, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Request, Error> {
         let mut url = self
             .origin
             .join(path)
@@ -87,10 +101,10 @@ impl<T: Transport> Client<T> {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let response = self
-            .transport
-            .execute(Request { url, method, body })
-            .await?;
+        Ok(Request { url, method, body })
+    }
+
+    fn decode<R: DeserializeOwned>(&self, response: transport::Response) -> Result<R, Error> {
         if response.body.len() > self.max_response_bytes {
             return Err(Error::ResponseTooLarge);
         }

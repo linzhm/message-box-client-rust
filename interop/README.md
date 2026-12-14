@@ -146,3 +146,34 @@ both post-auth route handlers. Both receivers see only their own payment.
 The comparison uses unsigned BEEF, synthetic wallet verdicts and no listener.
 Mixed or blocked batch planning, an aggregate operator output and BRC-105
 are separate follow-ups.
+
+## Legacy operator-fee batch
+
+The same harness covers the two positive operator cases behind the
+`MESSAGEBOX_OPERATOR_FEE_CASE` selector (`combined` and `operator-only`).
+Each tests one blocked quote row and two submitted rows. At 37 sats per
+selected delivery the transaction has one 74-sat operator output at index 0.
+The combined case adds recipient outputs of 19 and 23 sats at indexes 1 and 2.
+
+`prepare_legacy_batch` keeps the caller's explicit origin and checks the
+authenticated quote identity, fee cap and recipient scope. Check the reported
+operator identity against the application's trust policy and use the same
+sender identity for wallet key derivation and authentication. The caller owns
+wallet approval and supplies BEEF. `send_legacy_batch` binds successful and
+partial responses to their reported recipient/ID pairs. Transport failures
+use the crate's typed error. `send_recipient_batch` keeps the existing strict
+all-results contract.
+
+Run from the client checkout with `case_name` set to either selector, and
+`fixture` and `capture` set to new paths.
+
+```sh
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_OPERATOR_FEE_CASE="$case_name" MESSAGEBOX_PAID_BATCH_OUTPUT="$fixture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/recipient_batch_driver.ts
+MESSAGEBOX_PAID_BATCH_FIXTURE="$fixture" MESSAGEBOX_PAID_BATCH_OUTPUT="$capture" cargo test --locked --offline --test recipient_batch legacy_batch_matches_pinned_ts -- --ignored --exact
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_OPERATOR_FEE_CASE="$case_name" MESSAGEBOX_PAID_BATCH_INPUT="$capture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/recipient_batch_driver.ts
+```
+
+Set `MESSAGEBOX_LEGACY_RECOVERY=1` with the generated Rust input to additionally
+inject one replay-write failure into the pinned TS route. The exact retry
+must reuse the wallet acceptance, with no partial delivery after the failure.
+The fixtures use synthetic identity, balance, BEEF and wallet results.
