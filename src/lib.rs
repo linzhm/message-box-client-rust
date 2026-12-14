@@ -1,8 +1,10 @@
 //! Typed MessageBox wire client. See README for authentication interoperability limits.
-//! No message encryption, payment processing, auto-acknowledgement or retries here.
+//! Applications own encryption, wallet actions, acknowledgement and retries.
+mod recipient_payment;
 pub mod transport;
 pub mod types;
 pub use bsv;
+pub use recipient_payment::{RecipientPayment, RecipientPaymentPlan};
 use serde::{de::DeserializeOwned, Serialize};
 use transport::{Request, Transport};
 pub use types::*;
@@ -26,6 +28,10 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("response exceeds client decoding limit")]
     ResponseTooLarge,
+    #[error("wallet failed: {0}")]
+    Wallet(String),
+    #[error("the recipient wallet did not accept the payment")]
+    PaymentNotAccepted,
     #[error("unexpected response: {0}")]
     Protocol(String),
 }
@@ -104,14 +110,52 @@ impl<T: Transport> Client<T> {
             .await
     }
     pub async fn send(&self, request: &SendRequest) -> Result<SendResponse, Error> {
-        let m = &request.message;
+        self.send_message(&request.message, None).await
+    }
+
+    /// Submit a caller-prepared single-recipient fee with no operator fee.
+    pub async fn send_with_recipient_payment(
+        &self,
+        request: &SendRequest,
+        payment: &RecipientPayment,
+    ) -> Result<SendResponse, Error> {
+        if !payment
+            .recipient
+            .eq_ignore_ascii_case(&request.message.recipient)
+        {
+            return Err(invalid(
+                "message recipient does not match the payment output",
+            ));
+        }
+        self.send_message(&request.message, Some(payment)).await
+    }
+
+    async fn send_message(
+        &self,
+        m: &Message,
+        payment: Option<&RecipientPayment>,
+    ) -> Result<SendResponse, Error> {
         key(&m.recipient)?;
         exact(&m.message_box, 128)?;
         exact(&m.message_id, 256)?;
         if m.body.len() > 4 * 1024 * 1024 {
             return Err(invalid("body exceeds 4 MiB"));
         }
-        let response: SendResponse = self.post("/sendMessage", request).await?;
+        #[derive(Serialize)]
+        struct Body<'a> {
+            message: &'a Message,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            payment: Option<&'a RecipientPayment>,
+        }
+        let response: SendResponse = self
+            .post(
+                "/sendMessage",
+                &Body {
+                    message: m,
+                    payment,
+                },
+            )
+            .await?;
         if response.results.len() != 1
             || !response.results[0]
                 .recipient

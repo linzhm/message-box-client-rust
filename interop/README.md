@@ -88,3 +88,34 @@ This demonstrates that an invalid response proof is rejected even when the serve
 has already committed the write. It does not establish expected-server identity
 pinning or every signature-error case. Stop both temporary processes afterward.
 Raw logs remain local and are not tracked.
+
+## Offline single-recipient payment
+
+The authority is [TS Server 1.1.63 and Client 2.8.0](https://github.com/bsv-blockchain/ts-stack/tree/0eb7779e792bfe724a8ec5c7076c59704eccc414).
+This fixture covers a zero operator fee and a 19-sat recipient fee. The
+normal TS client and the production post-auth handlers run in process. The
+driver injects the test identities, uses public fixture scalars and a fabricated
+previous output, and calls no external service. Wallet acceptance is synthetic.
+The shared receiver flow checks the original recipient output, acknowledges
+the message, and verifies replay refusal after acknowledgement.
+
+In a clean client checkout, set `ts` to an independent checkout at the pinned
+TS commit. Set `fixture` and `capture` to new absolute file paths for the TS
+and Rust requests. Prepare the locked test dependencies and configuration.
+
+```sh
+(cd interop && npm ci --ignore-scripts)
+python3 interop/configure.py "$ts" recipient-only-v1
+```
+
+From the client repository root, capture the TS case, exercise the Rust client
+against the captured responses, and give the Rust request to the TS handlers.
+
+```sh
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_RECIPIENT_ONLY_OUTPUT="$fixture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/recipient_only_driver.ts
+MESSAGEBOX_RECIPIENT_ONLY_FIXTURE="$fixture" MESSAGEBOX_RECIPIENT_ONLY_OUTPUT="$capture" cargo test --locked --offline --test recipient_only recipient_only_matches_pinned_ts -- --ignored --exact
+ENABLE_FIREBASE=false MESSAGE_BOX_MONETIZATION_ENABLED=false MESSAGEBOX_RECIPIENT_ONLY_INPUT="$capture" interop/node_modules/.bin/tsx --tsconfig interop/tsconfig.local.json interop/recipient_only_driver.ts
+```
+
+The Rust server's companion test consumes the versioned TS case. The two Rust
+implementations have no dependency on each other.
