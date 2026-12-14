@@ -1,5 +1,7 @@
 //! Typed MessageBox wire client. See README for authentication interoperability limits.
 //! No message encryption, payment processing, auto-acknowledgement or retries here.
+#[cfg(feature = "host-discovery")]
+pub mod host_discovery;
 pub mod transport;
 pub mod types;
 pub use bsv;
@@ -10,6 +12,9 @@ use url::Url;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[cfg(feature = "host-discovery")]
+    #[error("host advertisement lookup failed: {0}")]
+    HostLookup(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("authentication transport failed: {0}")]
