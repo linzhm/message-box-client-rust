@@ -56,6 +56,7 @@ fn request() -> SendRequest {
 }
 #[derive(Clone, Default)]
 struct Host {
+    quote: Option<Value>,
     fee: i32,
     unsigned: bool,
     changed: bool,
@@ -76,6 +77,17 @@ impl Transport for Host {
                 return Err(Error::Timeout);
             }
             json!({"status":"success","message":"ok","results":[{"messageId":"one","recipient":request().message.recipient}]})
+        } else if let Some(quote) = &self.quote {
+            assert_eq!(r.method, "GET");
+            assert_eq!(r.url.path(), "/permissions/quote");
+            assert_eq!(
+                r.url.query().unwrap(),
+                format!(
+                    "messageBox=payment_inbox&recipient={}&operatorTarget=1",
+                    request().message.recipient
+                )
+            );
+            json!({"status":"success","description":"quote","quote":quote})
         } else {
             assert_eq!(r.url.path(), "/permissions/quote");
             json!({"status":"success","description":"quote","quote":{"deliveryFee":10,"recipientFee":self.fee}})
@@ -172,4 +184,109 @@ async fn caller_explicitly_resumes_identical_body() {
         assert_eq!(v["payment"]["tx"], json!(tx));
         assert_eq!(v["payment"]["outputs"][0]["outputIndex"], 0);
     }
+}
+
+fn quoted_host() -> Host {
+    Host {
+        quote: Some(json!({"deliveryFee":10,"recipientFee":0,"operatorTarget":{
+            "satoshis":10,"lockingScript":format!("76a914{}88ac","ab".repeat(20)),
+            "protocol":"wallet payment","paymentRemittance":{
+                "senderIdentityKey":key(1).to_public_key().to_der_hex(),
+                "derivationPrefix":"AAECAwQFBgcICQoLDA0ODw==",
+                "derivationSuffix":"EBESExQVFhcYGRobHB0eHw=="
+            }
+        }})),
+        ..Default::default()
+    }
+}
+
+async fn quoted_plan(host: Host, price: u64, cap: u64) -> Result<LegacySinglePaymentPlan, Error> {
+    Client::new(URL, host)?
+        .prepare_quoted_single_payment(
+            &request(),
+            &key(2).to_public_key().to_der_hex(),
+            &key(1).to_public_key().to_der_hex(),
+            price,
+            cap,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn quoted_target_is_required_and_checked_before_binding() {
+    for (path, value) in [
+        ("/deliveryFee", json!(11)),
+        ("/recipientFee", json!(1)),
+        ("/operatorTarget", Value::Null),
+        ("/operatorTarget/satoshis", json!(9)),
+        ("/operatorTarget/protocol", json!("basket insertion")),
+        (
+            "/operatorTarget/lockingScript",
+            json!(format!("76a914{}88ac", "AB".repeat(20))),
+        ),
+        (
+            "/operatorTarget/lockingScript",
+            json!(format!("76a914{}88ad", "ab".repeat(20))),
+        ),
+        ("/operatorTarget/lockingScript", json!("76a91488ac")),
+        (
+            "/operatorTarget/paymentRemittance/senderIdentityKey",
+            json!(key(4).to_public_key().to_der_hex()),
+        ),
+        (
+            "/operatorTarget/paymentRemittance/derivationPrefix",
+            json!("!!!!"),
+        ),
+        (
+            "/operatorTarget/paymentRemittance/derivationSuffix",
+            json!("AQ=="),
+        ),
+    ] {
+        let mut host = quoted_host();
+        *host.quote.as_mut().unwrap().pointer_mut(path).unwrap() = value;
+        assert!(quoted_plan(host, 10, 10).await.is_err(), "{path}");
+    }
+    assert!(quoted_plan(Host::default(), 10, 10).await.is_err());
+    assert!(quoted_plan(
+        Host {
+            unsigned: true,
+            ..quoted_host()
+        },
+        10,
+        10
+    )
+    .await
+    .is_err());
+    assert!(quoted_plan(quoted_host(), 11, 12).await.is_err());
+    assert!(quoted_plan(quoted_host(), 10, 9).await.is_err());
+    assert!(Client::new(URL, quoted_host())
+        .unwrap()
+        .prepare_quoted_single_payment(
+            &request(),
+            &key(4).to_public_key().to_der_hex(),
+            &key(1).to_public_key().to_der_hex(),
+            10,
+            10
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn quoted_target_preserves_remittance_and_exact_transaction() {
+    let host = quoted_host();
+    let plan = quoted_plan(host.clone(), 10, 10).await.unwrap();
+    let tx = synthetic_atomic_beef(plan.outputs());
+    let bound = plan.bind(tx.clone()).unwrap();
+    let client = Client::new(URL, host.clone()).unwrap();
+    assert!(matches!(
+        client.send_legacy_single_payment(&bound).await,
+        Err(Error::Timeout)
+    ));
+    let body: Value = serde_json::from_slice(&host.writes.lock().unwrap()[0]).unwrap();
+    assert_eq!(
+        body["payment"]["outputs"][0]["paymentRemittance"],
+        host.quote.unwrap()["operatorTarget"]["paymentRemittance"]
+    );
+    assert_eq!(body["payment"]["tx"], json!(tx));
 }
