@@ -56,6 +56,7 @@ fn request() -> SendRequest {
 }
 #[derive(Clone, Default)]
 struct Host {
+    expected_box: Option<&'static str>,
     quote: Option<Value>,
     fee: i32,
     unsigned: bool,
@@ -85,7 +86,8 @@ impl Transport for Host {
             assert_eq!(
                 r.url.query().unwrap(),
                 format!(
-                    "messageBox=payment_inbox&recipient={}&operatorTarget=1",
+                    "messageBox={}&recipient={}&operatorTarget=1",
+                    self.expected_box.unwrap_or("payment_inbox"),
                     request().message.recipient
                 )
             );
@@ -341,4 +343,35 @@ async fn adopted_quote_rejects_other_target_and_unapproved_terms() {
     assert!(plan
         .bind(synthetic_atomic_beef(other_plan.outputs()))
         .is_err());
+}
+
+#[tokio::test]
+async fn ordinary_inbox_quotes_only_the_requested_box() {
+    let host = Host {
+        expected_box: Some("inbox"),
+        ..quoted_host()
+    };
+    let client = Client::new(URL, host.clone()).unwrap();
+    let operator = key(2).to_public_key().to_der_hex();
+    let sender = key(1).to_public_key().to_der_hex();
+    let mut req = request();
+    for name in ["Inbox", "other_inbox", "payment_inbox_extra"] {
+        req.message.message_box = name.into();
+        assert!(client
+            .request_single_payment_quote(&req, &operator, &sender)
+            .await
+            .is_err());
+    }
+    assert_eq!(*host.reads.lock().unwrap(), 0);
+
+    req.message.message_box = "inbox".into();
+    let quote = client
+        .request_single_payment_quote(&req, &operator, &sender)
+        .await
+        .unwrap();
+    assert_eq!(quote.message().message_box, "inbox");
+    assert_eq!(quote.delivery_fee(), 10);
+    assert_eq!(quote.into_plan(10, 10).unwrap().outputs()[0].satoshis, 10);
+    assert_eq!(*host.reads.lock().unwrap(), 1);
+    assert!(host.writes.lock().unwrap().is_empty());
 }
