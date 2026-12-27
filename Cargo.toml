@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.94"
 publish = false
 license-file = "LICENSE"
-description = "Typed, free-operation MessageBox HTTP client"
+description = "Typed MessageBox HTTP client"
 
 [dependencies]
 async-trait = "0.1"
