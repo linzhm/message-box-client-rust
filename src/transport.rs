@@ -39,7 +39,7 @@ pub trait Transport: Send + Sync {
 #[cfg(feature = "experimental-auth")]
 pub struct AuthTransport {
     auth: AuthFetch<Arc<ProtoWallet>>,
-    wallet: Arc<ProtoWallet>,
+    pub(crate) wallet: Arc<ProtoWallet>,
     timeout: Duration,
 }
 #[cfg(feature = "experimental-auth")]

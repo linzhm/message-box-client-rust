@@ -649,10 +649,12 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bsv-sdk",
+ "futures-util",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "url",
 ]
 
