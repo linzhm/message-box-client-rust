@@ -131,17 +131,30 @@ impl<T: Transport> Client<T> {
         contract_price: u64,
         maximum_payment: u64,
     ) -> Result<LegacySinglePaymentPlan, Error> {
+        if !(1..=i32::MAX as u64).contains(&contract_price) || contract_price > maximum_payment {
+            return Err(invalid(
+                "expected payment_inbox and a positive contract price within budget",
+            ));
+        }
+        self.request_single_payment_quote(request, expected_operator, authenticated_sender)
+            .await?
+            .into_plan(contract_price, maximum_payment)
+    }
+
+    /// Read the pinned operator's target before adopting commercial terms.
+    /// The caller supplies the transport sender, checked against the remittance.
+    pub async fn request_single_payment_quote(
+        &self,
+        request: &SendRequest,
+        expected_operator: &str,
+        authenticated_sender: &str,
+    ) -> Result<SinglePaymentQuote, Error> {
         let message = &request.message;
         validate_outgoing_message(message)?;
         key(expected_operator)?;
         key(authenticated_sender)?;
-        if message.message_box != "payment_inbox"
-            || !(1..=i32::MAX as u64).contains(&contract_price)
-            || contract_price > maximum_payment
-        {
-            return Err(invalid(
-                "expected payment_inbox and a positive contract price within budget",
-            ));
+        if message.message_box != "payment_inbox" {
+            return Err(invalid("expected payment_inbox"));
         }
         let get = self.request(
             "GET",
@@ -154,10 +167,13 @@ impl<T: Transport> Client<T> {
             None,
         )?;
         let (response, signer) = self.transport.execute_with_identity(get).await?;
-        let TargetResponse {
-            status: crate::Success::Success,
-            quote,
-        } = self.decode(response)?;
+        let (
+            TargetResponse {
+                status: crate::Success::Success,
+                quote,
+            },
+            body,
+        ) = self.decode_with_body(response)?;
         if signer.as_deref() != Some(expected_operator) {
             return Err(Error::Protocol(
                 "unexpected or unauthenticated quote operator".into(),
@@ -165,9 +181,10 @@ impl<T: Transport> Client<T> {
         }
         let target = quote.operator_target;
         let remittance = target.payment_remittance;
-        if u64::from(quote.delivery_fee) != contract_price
+        let fee = u64::from(quote.delivery_fee);
+        if !(1..=i32::MAX as u64).contains(&fee)
             || quote.recipient_fee != 0
-            || target.satoshis != contract_price
+            || target.satoshis != fee
             || target.protocol != "wallet payment"
             || remittance.sender_identity_key != authenticated_sender
         {
@@ -190,7 +207,7 @@ impl<T: Transport> Client<T> {
                 bsv::primitives::utils::from_hex(&script)
                     .map_err(|_| invalid("invalid payment script"))?,
             ),
-            satoshis: contract_price,
+            satoshis: fee,
             output_description: "MessageBox server delivery fee".into(),
             custom_instructions: None,
             basket: None,
@@ -202,14 +219,67 @@ impl<T: Transport> Client<T> {
             derivation_prefix: quote_nonce(&remittance.derivation_prefix)?,
             derivation_suffix: quote_nonce(&remittance.derivation_suffix)?,
         };
-        Ok(LegacySinglePaymentPlan {
+        Ok(SinglePaymentQuote {
+            body,
+            sender: authenticated_sender.into(),
             origin: self.origin.origin().ascii_serialization(),
             operator: expected_operator.into(),
             message: message.clone(),
-            outputs: [output],
+            output,
+            payment,
+        })
+    }
+}
+
+/// An immutable offer. Only the host can adopt its terms and supply a budget.
+pub struct SinglePaymentQuote {
+    body: Vec<u8>,
+    sender: String,
+    origin: String,
+    operator: String,
+    message: Message,
+    output: CreateActionOutput,
+    payment: WalletPayment,
+}
+
+impl SinglePaymentQuote {
+    /// Exact response body from the transport, without an authentication transcript.
+    pub fn response_body(&self) -> &[u8] {
+        &self.body
+    }
+    pub fn operator_identity(&self) -> &str {
+        &self.operator
+    }
+    pub fn sender_identity(&self) -> &str {
+        &self.sender
+    }
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+    pub fn message(&self) -> &Message {
+        &self.message
+    }
+    pub fn delivery_fee(&self) -> u64 {
+        self.output.satoshis
+    }
+
+    /// Release this offer's original target only for the adopted price and wallet cap.
+    pub fn into_plan(
+        self,
+        contract_price: u64,
+        maximum_payment: u64,
+    ) -> Result<LegacySinglePaymentPlan, Error> {
+        if self.delivery_fee() != contract_price || contract_price > maximum_payment {
+            return Err(invalid("quote does not match contract price or budget"));
+        }
+        Ok(LegacySinglePaymentPlan {
+            origin: self.origin,
+            operator: self.operator,
+            message: self.message,
+            outputs: [self.output],
             remittances: [InternalizeOutput::WalletPayment {
                 output_index: 0,
-                payment,
+                payment: self.payment,
             }],
         })
     }

@@ -5,7 +5,7 @@ pub mod transport;
 pub mod types;
 pub use bsv;
 use serde::{de::DeserializeOwned, Serialize};
-pub use single_payment::{LegacySinglePayment, LegacySinglePaymentPlan};
+pub use single_payment::{LegacySinglePayment, LegacySinglePaymentPlan, SinglePaymentQuote};
 use transport::{Request, Transport};
 pub use types::*;
 use url::Url;
@@ -98,6 +98,13 @@ impl<T: Transport> Client<T> {
     }
 
     fn decode<R: DeserializeOwned>(&self, response: transport::Response) -> Result<R, Error> {
+        self.decode_with_body(response).map(|(value, _)| value)
+    }
+
+    fn decode_with_body<R: DeserializeOwned>(
+        &self,
+        response: transport::Response,
+    ) -> Result<(R, Vec<u8>), Error> {
         if response.body.len() > self.max_response_bytes {
             return Err(Error::ResponseTooLarge);
         }
@@ -108,7 +115,7 @@ impl<T: Transport> Client<T> {
                 body: response.body,
             });
         }
-        Ok(serde_json::from_slice(&response.body)?)
+        Ok((serde_json::from_slice(&response.body)?, response.body))
     }
     async fn post<B: Serialize, R: DeserializeOwned>(
         &self,
