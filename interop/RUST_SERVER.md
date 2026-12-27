@@ -71,3 +71,25 @@ expected identity and redirect policy are deployment trust choices, not addition
 business endpoints or prerequisites for this controlled free-API acceptance.
 No new framework, crypto, redirect exploit test or pin policy is implemented.
 The existing SDK adapter remains explicitly experimental.
+
+## Receive-only live rooms
+
+Client base `aa4099d23e1971f6b30d4f98fe2ffe6c019ceaa4`.
+Build Rust Server `8fc9351a73063b2244c9c30b3dc266ecd46f8a5e` with
+`cargo build --locked --bin message-box-server`. From the client run
+
+```sh
+MESSAGEBOX_RUST_SERVER_BIN=/absolute/path/to/target/debug/message-box-server \
+  cargo test --locked --features experimental-live --test live_rust -- --ignored --nocapture
+```
+
+The new test alone enables WebSockets and two free boxes. Before implementation
+it failed with E0599 (missing `subscribe`). Both loopback tests passed after
+implementation, including the original HTTP lifecycle with WebSockets disabled.
+
+| Capability | Evidence and limits |
+| --- | --- |
+| Direct Engine.IO 4, Socket.IO default namespace, BRC-103 authMessage | Verified against Rust. Wrong pin rejected. HTTP writes for another box and another identity precede the expected notification. |
+| Recovery | Verified server shutdown closes the stream. One offline HTTP send, explicit rejoin, list returns exactly online and offline IDs, then the next live hint arrives. |
+| [TS reference](https://github.com/bsv-blockchain/ts-stack/blob/0eb7779e792bfe724a8ec5c7076c59704eccc414/packages/messaging/message-box-client/src/MessageBoxClient.ts#L1193) | Reviewed join and polling semantics. This slice has no TS runtime verification. |
+| Other live features | Polling upgrade, TLS, automatic room restoration, live writes and decryption excluded from this loopback receive slice. Direct transport adapted from draft #6 at cff2a2a. |

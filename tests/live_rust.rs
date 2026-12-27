@@ -22,12 +22,13 @@ struct Server {
     binary: PathBuf,
     address: Option<SocketAddr>,
     identity: Option<String>,
+    live: bool,
 }
 impl Server {
     fn new() -> Self {
         let binary = PathBuf::from(
             std::env::var("MESSAGEBOX_RUST_SERVER_BIN")
-                .expect("set MESSAGEBOX_RUST_SERVER_BIN to the verified c43f8da0 release binary"),
+                .expect("set MESSAGEBOX_RUST_SERVER_BIN to the verified Rust server binary"),
         );
         assert!(binary.is_absolute());
         let key = PrivateKey::from_random().unwrap();
@@ -54,6 +55,7 @@ impl Server {
             binary,
             address: None,
             identity: None,
+            live: false,
         }
     }
     fn start(&mut self) {
@@ -61,7 +63,12 @@ impl Server {
         let bind = self
             .address
             .map_or_else(|| "127.0.0.1:0".to_string(), |a| a.to_string());
-        let config = serde_json::json!({"bind":bind,"dataDir":self.root.join("data"),"identityKeyFile":self.root.join("identity.key"),"freeBoxes":["inbox"],"corsMode":"disabled","enableWebSockets":false});
+        let boxes = if self.live {
+            vec!["inbox", "other"]
+        } else {
+            vec!["inbox"]
+        };
+        let config = serde_json::json!({"bind":bind,"dataDir":self.root.join("data"),"identityKeyFile":self.root.join("identity.key"),"freeBoxes":boxes,"corsMode":"disabled","enableWebSockets":self.live});
         let config_file = self.root.join("config.json");
         fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
         let child = Command::new(&self.binary)
@@ -353,6 +360,83 @@ async fn authenticated_rust_lifecycle_and_restart() {
     recipient.reconnect();
     assert!(recipient.list(&list).await.unwrap().messages.is_empty());
     println!("PASS blocked sender and acknowledged deletion persists after second restart");
+    server.stop();
+    server.cleanup();
+}
+
+#[cfg(feature = "experimental-live")]
+#[tokio::test]
+#[ignore = "requires MESSAGEBOX_RUST_SERVER_BIN with authenticated WebSockets"]
+async fn notifications_are_scoped_and_list_recovers_offline_delivery() {
+    let mut server = Server::new();
+    server.live = true;
+    server.start();
+    let pin = server.identity.clone().unwrap();
+    let a = PrivateKey::from_random().unwrap();
+    let b = PrivateKey::from_random().unwrap();
+    let aid = a.to_public_key().to_der_hex();
+    let bid = b.to_public_key().to_der_hex();
+    let mut sender = client(&server.origin(), a);
+    let mut recipient = client(&server.origin(), b);
+    let send = |id: &str, to: &str, name: &str| SendRequest {
+        message: Message {
+            recipient: to.into(),
+            message_box: name.into(),
+            message_id: id.into(),
+            body: r#"{"text":"restart 世界","n":1}"#.into(),
+        },
+    };
+    let list = ListRequest {
+        message_box: "inbox".into(),
+        ..Default::default()
+    };
+    assert!(recipient.subscribe("inbox", &aid).await.is_err());
+    let mut live = recipient.subscribe("inbox", &pin).await.unwrap();
+    sender
+        .send(&send("other-box", &bid, "other"))
+        .await
+        .unwrap();
+    recipient
+        .send(&send("other-user", &aid, "inbox"))
+        .await
+        .unwrap();
+    sender.send(&send("online", &bid, "inbox")).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), live.changed())
+            .await
+            .unwrap()
+            .unwrap(),
+        "online"
+    );
+    assert_message(&recipient.list(&list).await.unwrap(), "online", &aid);
+    server.stop();
+    assert!(tokio::time::timeout(Duration::from_secs(5), live.changed())
+        .await
+        .unwrap()
+        .is_err());
+    drop(live);
+    server.start();
+    sender.reconnect();
+    recipient.reconnect();
+    sender.send(&send("offline", &bid, "inbox")).await.unwrap();
+    let mut resumed = recipient.subscribe("inbox", &pin).await.unwrap();
+    let page = recipient.list(&list).await.unwrap();
+    let mut ids: Vec<_> = page
+        .messages
+        .iter()
+        .map(|m| m.message_id.as_str())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["offline", "online"]);
+    sender.send(&send("after", &bid, "inbox")).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), resumed.changed())
+            .await
+            .unwrap()
+            .unwrap(),
+        "after"
+    );
+    drop(resumed);
     server.stop();
     server.cleanup();
 }

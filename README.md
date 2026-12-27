@@ -41,8 +41,31 @@ server stores `body` as a JSON envelope containing `message` (and possibly
 `payment`). Listing returns that stored string unchanged. This layer neither
 automatically encrypts/decrypts nor processes received payments, auto-acks, or
 walks pages. Callers must not mistake it for full high-level TS MessageBoxClient
-behavior. Batch send, realtime, FCM delivery, PayMessage and MOSAIC drivers are
+behavior. Batch send, FCM delivery, PayMessage and MOSAIC drivers are
 outside this candidate. Device API calls only manage registrations.
+
+## Receive change notifications on loopback
+
+Enable `experimental-live` for direct WebSocket on a numeric HTTP loopback
+origin. Use the same `Client<AuthTransport>` and a trusted server identity.
+The SDK authenticates the session with the client's existing wallet. Only
+the wallet's own room can be joined. Subscription waits for room confirmation.
+
+```rust,ignore
+let mut inbox = client.subscribe("inbox", &server_identity).await?;
+let pending = client.list(&request).await?; // request.message_box == "inbox"
+// Process pending pages, then wait for hints between periodic reads.
+let hint = inbox.changed().await?;
+let refreshed = client.list(&request).await?;
+```
+
+A hint carries only an ID. It proves no fulfillment and triggers no model,
+ACK, send or payment. Keep listing periodically because hints can be lost.
+On disconnect drop the subscription, call `client.reconnect()` if the HTTP
+session also needs resetting, subscribe again, then list all pending pages.
+Reconcile by sender and message ID. The caller decides when to acknowledge.
+
+[Loopback evidence and scope](interop/RUST_SERVER.md#receive-only-live-rooms)
 
 ## Operator delivery for one message
 

@@ -1,5 +1,7 @@
 //! Typed MessageBox wire client. See README for authentication interoperability limits.
 //! Applications own encryption, wallet actions, acknowledgement and retries.
+#[cfg(feature = "experimental-live")]
+pub mod live;
 mod single_payment;
 pub mod transport;
 pub mod types;
