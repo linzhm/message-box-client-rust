@@ -22,6 +22,14 @@ pub struct Response {
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn execute(&self, request: Request) -> Result<Response, Error>;
+
+    /// The identity authenticated for this exact response, when available.
+    async fn execute_with_identity(
+        &self,
+        request: Request,
+    ) -> Result<(Response, Option<String>), Error> {
+        Ok((self.execute(request).await?, None))
+    }
 }
 /// EXPERIMENTAL: SDK redirects are not constrained and no server identity pin is enforced.
 /// Do not use with production secrets or untrusted endpoints.
@@ -62,6 +70,15 @@ impl AuthTransport {
 #[async_trait]
 impl Transport for AuthTransport {
     async fn execute(&self, request: Request) -> Result<Response, Error> {
+        self.execute_with_identity(request)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn execute_with_identity(
+        &self,
+        request: Request,
+    ) -> Result<(Response, Option<String>), Error> {
         let mut headers = HashMap::new();
         if request.body.is_some() {
             headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -81,9 +98,12 @@ impl Transport for AuthTransport {
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|e| Error::Authentication(e.to_string()))?;
-        Ok(Response {
-            status: response.status,
-            body: response.body,
-        })
+        Ok((
+            Response {
+                status: response.status,
+                body: response.body,
+            },
+            response.server_identity_key,
+        ))
     }
 }
