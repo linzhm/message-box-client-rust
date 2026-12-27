@@ -44,6 +44,31 @@ walks pages. Callers must not mistake it for full high-level TS MessageBoxClient
 behavior. Batch send, realtime, FCM delivery, PayMessage and MOSAIC drivers are
 outside this candidate. Device API calls only manage registrations.
 
+## Operator delivery for one message
+
+This subset of #4 uses the existing legacy JSON body. It does not implement
+#5 BRC-105 request fees, batches or recipient payments. Use only an isolated
+authenticated loopback host and disposable Regtest accounts for evaluation.
+
+1. Call `prepare_legacy_single_payment(&request, 10, &wallet, originator)`.
+   The signed quote must have a positive delivery fee within the supplied
+   cap and zero recipient fee. Verify `operator_identity()` against the
+   intended server and inspect `outputs()` before authorizing any action.
+   The caller must use the same sender identity for payment and transport.
+2. The caller owns approval, signing, network fees and submission. The cap
+   covers only delivery. Preserve output zero, using the plan's action options
+   and description. Pass the resulting Atomic BEEF bytes to `plan.bind(tx)`.
+   Binding checks the subject output script and amount. Only the receiving
+   wallet and chain can establish actual settlement.
+3. Call `send_legacy_single_payment(&bound)`. Keep the same bound value
+   while the outcome is uncertain. Reconcile first. For a recoverable failure,
+   explicitly resubmit that value on the original origin with the same sender.
+   Never create another wallet action to retry. A completed replay can return
+   HTTP 409. There is no automatic retry or persistent client journal.
+
+The transport must supply the authenticated signer of each response. The
+send response check occurs after transmission and cannot prevent a redirect.
+
 ## Authentication limits
 
 `experimental-auth` is deliberately opt-in. Official rs-sdk is pinned at
