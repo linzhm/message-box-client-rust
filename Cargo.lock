@@ -647,6 +647,7 @@ name = "message-box-client"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bsv-sdk",
  "serde",
  "serde_json",

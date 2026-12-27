@@ -50,7 +50,17 @@ This subset of #4 uses the existing legacy JSON body. It does not implement
 #5 BRC-105 request fees, batches or recipient payments. Use only an isolated
 authenticated loopback host and disposable Regtest accounts for evaluation.
 
-1. Call `prepare_legacy_single_payment(&request, 10, &wallet, originator)`.
+1. For a receiver-supplied target, call
+   `prepare_quoted_single_payment(&request, expected_operator, authenticated_sender, contract_price, maximum_payment)`.
+   Use the transport's existing sender public identity and a trusted operator
+   identity. The authenticated GET adds `operatorTarget=1` for `payment_inbox`.
+   The positive delivery fee and target amount must equal the contract price
+   within budget, with zero recipient fee. The plan exposes the quoted P2PKH
+   output and keeps the original wallet payment remittance for delivery.
+   The host trusts the pinned operator for script ownership. No wallet or
+   payer-side derivation is needed to plan. Stop on a missing or invalid target.
+
+   For legacy payer-side derivation only, call `prepare_legacy_single_payment(&request, 10, &wallet, originator)`.
    The signed quote must have a positive delivery fee within the supplied
    cap and zero recipient fee. Verify `operator_identity()` against the
    intended server and inspect `outputs()` before authorizing any action.

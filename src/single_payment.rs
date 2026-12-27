@@ -79,6 +79,142 @@ struct Payment {
     description: &'static str,
 }
 
+#[derive(serde::Deserialize)]
+struct TargetResponse {
+    status: crate::Success,
+    quote: TargetQuote,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetQuote {
+    delivery_fee: u32,
+    recipient_fee: i32,
+    operator_target: OperatorTarget,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperatorTarget {
+    satoshis: u64,
+    locking_script: String,
+    protocol: String,
+    payment_remittance: Remittance,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Remittance {
+    sender_identity_key: String,
+    derivation_prefix: String,
+    derivation_suffix: String,
+}
+
+fn quote_nonce(value: &str) -> Result<Vec<u8>, Error> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    STANDARD
+        .decode(value)
+        .ok()
+        .filter(|v| v.len() == 16)
+        .ok_or_else(|| invalid("expected a 16-byte Base64 remittance component"))
+}
+
+impl<T: Transport> Client<T> {
+    /// Request the pinned operator's public payment target for payment_inbox.
+    /// Supply the sender identity used by the authenticated transport. The host
+    /// owns approval, construction and signing. Missing targets are fatal.
+    pub async fn prepare_quoted_single_payment(
+        &self,
+        request: &SendRequest,
+        expected_operator: &str,
+        authenticated_sender: &str,
+        contract_price: u64,
+        maximum_payment: u64,
+    ) -> Result<LegacySinglePaymentPlan, Error> {
+        let message = &request.message;
+        validate_outgoing_message(message)?;
+        key(expected_operator)?;
+        key(authenticated_sender)?;
+        if message.message_box != "payment_inbox"
+            || !(1..=i32::MAX as u64).contains(&contract_price)
+            || contract_price > maximum_payment
+        {
+            return Err(invalid(
+                "expected payment_inbox and a positive contract price within budget",
+            ));
+        }
+        let get = self.request(
+            "GET",
+            "/permissions/quote",
+            vec![
+                ("messageBox", message.message_box.clone()),
+                ("recipient", message.recipient.clone()),
+                ("operatorTarget", "1".into()),
+            ],
+            None,
+        )?;
+        let (response, signer) = self.transport.execute_with_identity(get).await?;
+        let TargetResponse {
+            status: crate::Success::Success,
+            quote,
+        } = self.decode(response)?;
+        if signer.as_deref() != Some(expected_operator) {
+            return Err(Error::Protocol(
+                "unexpected or unauthenticated quote operator".into(),
+            ));
+        }
+        let target = quote.operator_target;
+        let remittance = target.payment_remittance;
+        if u64::from(quote.delivery_fee) != contract_price
+            || quote.recipient_fee != 0
+            || target.satoshis != contract_price
+            || target.protocol != "wallet payment"
+            || remittance.sender_identity_key != authenticated_sender
+        {
+            return Err(invalid(
+                "operator quote does not match payment terms or sender",
+            ));
+        }
+        let script = target.locking_script;
+        if script.len() != 50
+            || !script.starts_with("76a914")
+            || !script.ends_with("88ac")
+            || !script
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(invalid("expected lowercase P2PKH locking script"));
+        }
+        let output = CreateActionOutput {
+            locking_script: Some(
+                bsv::primitives::utils::from_hex(&script)
+                    .map_err(|_| invalid("invalid payment script"))?,
+            ),
+            satoshis: contract_price,
+            output_description: "MessageBox server delivery fee".into(),
+            custom_instructions: None,
+            basket: None,
+            tags: None,
+        };
+        let payment = WalletPayment {
+            sender_identity_key: PublicKey::from_string(authenticated_sender)
+                .map_err(|_| invalid("invalid sender"))?,
+            derivation_prefix: quote_nonce(&remittance.derivation_prefix)?,
+            derivation_suffix: quote_nonce(&remittance.derivation_suffix)?,
+        };
+        Ok(LegacySinglePaymentPlan {
+            origin: self.origin.origin().ascii_serialization(),
+            operator: expected_operator.into(),
+            message: message.clone(),
+            outputs: [output],
+            remittances: [InternalizeOutput::WalletPayment {
+                output_index: 0,
+                payment,
+            }],
+        })
+    }
+}
+
 impl<T: Transport> Client<T> {
     /// Quote one message with a positive operator fee, and zero
     /// recipient fee. The caller owns the wallet approval and sender identity.
