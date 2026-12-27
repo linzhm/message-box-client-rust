@@ -90,7 +90,7 @@ authenticated loopback host and disposable Regtest accounts for evaluation.
    For a contract price known in advance, call
    `prepare_quoted_single_payment(&request, expected_operator, authenticated_sender, contract_price, maximum_payment)`.
    Use the transport's existing sender public identity and a trusted operator
-   identity. The authenticated GET adds `operatorTarget=1` for `payment_inbox`.
+   identity. The authenticated GET adds `operatorTarget=1` for `inbox` or `payment_inbox`.
    The positive delivery fee and target amount must equal the contract price
    within budget, with zero recipient fee. The plan exposes the quoted P2PKH
    output and keeps the original wallet payment remittance for delivery.

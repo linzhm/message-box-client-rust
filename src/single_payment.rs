@@ -120,7 +120,7 @@ fn quote_nonce(value: &str) -> Result<Vec<u8>, Error> {
 }
 
 impl<T: Transport> Client<T> {
-    /// Request the pinned operator's public payment target for payment_inbox.
+    /// Request the pinned operator's public payment target for inbox or payment_inbox.
     /// Supply the sender identity used by the authenticated transport. The host
     /// owns approval, construction and signing. Missing targets are fatal.
     pub async fn prepare_quoted_single_payment(
@@ -132,9 +132,7 @@ impl<T: Transport> Client<T> {
         maximum_payment: u64,
     ) -> Result<LegacySinglePaymentPlan, Error> {
         if !(1..=i32::MAX as u64).contains(&contract_price) || contract_price > maximum_payment {
-            return Err(invalid(
-                "expected payment_inbox and a positive contract price within budget",
-            ));
+            return Err(invalid("expected a positive contract price within budget"));
         }
         self.request_single_payment_quote(request, expected_operator, authenticated_sender)
             .await?
@@ -153,8 +151,8 @@ impl<T: Transport> Client<T> {
         validate_outgoing_message(message)?;
         key(expected_operator)?;
         key(authenticated_sender)?;
-        if message.message_box != "payment_inbox" {
-            return Err(invalid("expected payment_inbox"));
+        if !matches!(message.message_box.as_str(), "inbox" | "payment_inbox") {
+            return Err(invalid("expected inbox or payment_inbox"));
         }
         let get = self.request(
             "GET",
