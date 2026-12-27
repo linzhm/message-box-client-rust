@@ -50,7 +50,21 @@ This subset of #4 uses the existing legacy JSON body. It does not implement
 #5 BRC-105 request fees, batches or recipient payments. Use only an isolated
 authenticated loopback host and disposable Regtest accounts for evaluation.
 
-1. For a receiver-supplied target, call
+1. For dynamic terms, call
+   `request_single_payment_quote(&request, expected_operator, authenticated_sender)`.
+   Inspect `delivery_fee()` and retain `response_body()` before consuming the offer.
+   These are the exact transport body bytes. The transport reports the operator
+   checked by `operator_identity()` and supplies no transferable signature proof.
+   `sender_identity()` is the caller's transport identity checked against the
+   remittance. `origin()` and `message()` preserve local context. Only the box,
+   recipient and target flag go to GET /permissions/quote. The operator does
+   not attest to the message ID or body through this request.
+   After the host adopts terms for this offer, call
+   `quote.into_plan(contract_price, maximum_payment)` with an independent wallet
+   cap. This consumes the original target without another request. A quote
+   grants no spending authority.
+
+   For a contract price known in advance, call
    `prepare_quoted_single_payment(&request, expected_operator, authenticated_sender, contract_price, maximum_payment)`.
    Use the transport's existing sender public identity and a trusted operator
    identity. The authenticated GET adds `operatorTarget=1` for `payment_inbox`.

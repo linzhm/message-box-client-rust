@@ -60,6 +60,7 @@ struct Host {
     fee: i32,
     unsigned: bool,
     changed: bool,
+    reads: Arc<Mutex<usize>>,
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 #[async_trait::async_trait]
@@ -78,6 +79,7 @@ impl Transport for Host {
             }
             json!({"status":"success","message":"ok","results":[{"messageId":"one","recipient":request().message.recipient}]})
         } else if let Some(quote) = &self.quote {
+            *self.reads.lock().unwrap() += 1;
             assert_eq!(r.method, "GET");
             assert_eq!(r.url.path(), "/permissions/quote");
             assert_eq!(
@@ -95,7 +97,7 @@ impl Transport for Host {
         Ok((
             Response {
                 status: 200,
-                body: body.to_string().into_bytes(),
+                body: format!(" {body}\n").into_bytes(),
             },
             (!self.unsigned).then(|| {
                 key(if post && self.changed { 4 } else { 2 })
@@ -275,18 +277,68 @@ async fn quoted_target_is_required_and_checked_before_binding() {
 #[tokio::test]
 async fn quoted_target_preserves_remittance_and_exact_transaction() {
     let host = quoted_host();
-    let plan = quoted_plan(host.clone(), 10, 10).await.unwrap();
+    let client = Client::new(URL, host.clone()).unwrap();
+    let operator = key(2).to_public_key().to_der_hex();
+    let sender = key(1).to_public_key().to_der_hex();
+    let mut req = request();
+    let quote = client
+        .request_single_payment_quote(&req, &operator, &sender)
+        .await
+        .unwrap();
+    req.message.body.clear();
+    assert_eq!(quote.origin(), URL);
+    assert_eq!(quote.operator_identity(), operator);
+    assert_eq!(quote.sender_identity(), sender);
+    assert_eq!(json!(quote.message()), json!(request().message));
+    let raw = json!({"status":"success","description":"quote","quote":host.quote});
+    assert_eq!(quote.response_body(), format!(" {raw}\n").as_bytes());
+    assert_eq!(quote.delivery_fee(), 10);
+    let plan = quote.into_plan(10, 12).unwrap();
     let tx = synthetic_atomic_beef(plan.outputs());
     let bound = plan.bind(tx.clone()).unwrap();
-    let client = Client::new(URL, host.clone()).unwrap();
     assert!(matches!(
         client.send_legacy_single_payment(&bound).await,
         Err(Error::Timeout)
     ));
-    let body: Value = serde_json::from_slice(&host.writes.lock().unwrap()[0]).unwrap();
+    client.send_legacy_single_payment(&bound).await.unwrap();
+    assert_eq!(*host.reads.lock().unwrap(), 1);
+    let writes = host.writes.lock().unwrap();
+    assert_eq!(writes[0], writes[1]);
+    let body: Value = serde_json::from_slice(&writes[0]).unwrap();
+    assert_eq!(body["message"], json!(request().message));
     assert_eq!(
         body["payment"]["outputs"][0]["paymentRemittance"],
         host.quote.unwrap()["operatorTarget"]["paymentRemittance"]
     );
     assert_eq!(body["payment"]["tx"], json!(tx));
+}
+
+#[tokio::test]
+async fn adopted_quote_rejects_other_target_and_unapproved_terms() {
+    let host = quoted_host();
+    let client = Client::new(URL, host.clone()).unwrap();
+    let operator = key(2).to_public_key().to_der_hex();
+    let sender = key(1).to_public_key().to_der_hex();
+    let mut req = request();
+    req.message.message_box = "other".into();
+    assert!(client
+        .request_single_payment_quote(&req, &operator, &sender)
+        .await
+        .is_err());
+    assert_eq!(*host.reads.lock().unwrap(), 0);
+    for (price, cap) in [(9, 12), (10, 9)] {
+        let quote = client
+            .request_single_payment_quote(&request(), &operator, &sender)
+            .await
+            .unwrap();
+        assert!(quote.into_plan(price, cap).is_err());
+    }
+    let mut other = quoted_host();
+    other.quote.as_mut().unwrap()["operatorTarget"]["lockingScript"] =
+        json!(format!("76a914{}88ac", "cd".repeat(20)));
+    let other_plan = quoted_plan(other, 10, 12).await.unwrap();
+    let plan = quoted_plan(host, 10, 12).await.unwrap();
+    assert!(plan
+        .bind(synthetic_atomic_beef(other_plan.outputs()))
+        .is_err());
 }
